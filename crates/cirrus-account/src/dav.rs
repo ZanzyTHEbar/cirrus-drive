@@ -1,22 +1,168 @@
-use std::io::Read;
-use std::time::SystemTime;
+use std::fmt;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use dav_xml::elements::Response;
 use percent_encoding::percent_decode_str;
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
 use url::Url;
+use zeroize::Zeroizing;
 
-use crate::{AccountError, DirectorySnapshot, FileVersion};
+use crate::account_storage::StorageRoot;
+use crate::storage_backend::{
+    MetadataMode, MutationOutcome, NamespaceChange, StorageBackend, WriteBody, WriteCondition,
+    read_exact_body, strong_etag, valid_logical_path, valid_path_segment, valid_remote_id,
+};
+use crate::{AccountError, DirectorySnapshot, Entry, FileVersion};
 
 mod listing;
 
-// Complete decoded metadata remains bounded for existing snapshot/handle
-// consumers. FUSE also has an independent 16,384-live-inode mount limit.
-pub(crate) const MAX_ENTRIES: usize = 16_383;
-pub(crate) const MAX_METADATA: usize = 2 * 1024 * 1024;
-pub(crate) const MAX_PATH_DEPTH: usize = 128;
 const REQUEST: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/><oc:fileid/><oc:checksums/></d:prop></d:propfind>"#;
+const METADATA_UNAVAILABLE: &str = "directory metadata is temporarily unavailable";
+
+#[derive(Debug)]
+pub(super) struct PropertyFailure {
+    status: u16,
+    properties: Vec<&'static str>,
+}
+
+impl PropertyFailure {
+    pub(super) fn can_retry(&self) -> bool {
+        matches!(self.status, 408 | 425 | 429 | 503)
+    }
+
+    fn account_error(status: u16, properties: Vec<&'static str>) -> AccountError {
+        let mut error = AccountError::new(if status == 425 {
+            METADATA_UNAVAILABLE
+        } else {
+            "directory property request failed"
+        });
+        error.dav_properties = Some(Self { status, properties });
+        error
+    }
+}
+
+impl fmt::Display for PropertyFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DAV status {}; properties: ", self.status)?;
+        if self.properties.is_empty() {
+            f.write_str("none recognized")
+        } else {
+            f.write_str(&self.properties.join(", "))
+        }
+    }
+}
+
+/// Compose the storage side of an authenticated OpenCloud session. The client
+/// already carries the account's HTTPS trust policy, including any custom CA.
+pub(crate) fn opencloud_storage(
+    base: &Url,
+    token: &str,
+    client: &Client,
+) -> Arc<dyn StorageBackend> {
+    Arc::new(OpenCloudStorage {
+        base: base.clone(),
+        token: Zeroizing::new(token.to_owned()),
+        client: client.clone(),
+    })
+}
+
+struct OpenCloudStorage {
+    base: Url,
+    token: Zeroizing<String>,
+    client: Client,
+}
+
+impl StorageBackend for OpenCloudStorage {
+    fn directory_snapshot(
+        &self,
+        storage: &StorageRoot,
+        space: &str,
+        path: &[String],
+        mode: MetadataMode,
+    ) -> Result<DirectorySnapshot, AccountError> {
+        let (timeout, retries) = match mode {
+            MetadataMode::Retry => (Duration::from_secs(15), 4),
+            MetadataMode::Once => (Duration::from_secs(15), 0),
+            MetadataMode::Timed(timeout) => (timeout, 0),
+        };
+        let observe = || {
+            directory_snapshot_timed_in(
+                storage,
+                &self.base,
+                space,
+                path,
+                &self.token,
+                &self.client,
+                timeout,
+            )
+        };
+        for attempt in 0..retries {
+            match observe() {
+                Err(error) if error.message == METADATA_UNAVAILABLE => {
+                    std::thread::sleep(Duration::from_millis(100 << attempt));
+                }
+                result => return result,
+            }
+        }
+        observe()
+    }
+
+    fn read_range(
+        &self,
+        version: &FileVersion,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<u8>, AccountError> {
+        let (start, end) = range.into_inner();
+        read_range(&self.base, version, start, end, &self.token, &self.client)
+    }
+
+    fn put_file(
+        &self,
+        space: &str,
+        path: &[String],
+        body: WriteBody,
+        condition: WriteCondition<'_>,
+    ) -> Result<MutationOutcome, AccountError> {
+        put_file(
+            &self.base,
+            space,
+            path,
+            &self.token,
+            &self.client,
+            body,
+            condition,
+        )
+    }
+
+    fn change_namespace(
+        &self,
+        space: &str,
+        path: &[String],
+        change: NamespaceChange<'_>,
+    ) -> Result<MutationOutcome, AccountError> {
+        namespace_request(&self.base, space, path, &self.token, &self.client, change)
+    }
+
+    fn move_directory(
+        &self,
+        space: &str,
+        paths: (&[String], &[String]),
+        validator: &str,
+        replace: bool,
+    ) -> Result<MutationOutcome, AccountError> {
+        move_directory(
+            &self.base,
+            space,
+            paths,
+            &self.token,
+            &self.client,
+            validator,
+            replace,
+        )
+    }
+}
 
 struct Checksum(String);
 impl dav_xml::Element for Checksum {
@@ -73,23 +219,6 @@ impl TryFrom<&dav_xml::Value> for RawEtag {
     }
 }
 
-pub(crate) fn strong_etag(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (2..=1024).contains(&bytes.len())
-        && bytes[0] == b'"'
-        && bytes[bytes.len() - 1] == b'"'
-        && bytes[1..bytes.len() - 1]
-            .iter()
-            .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte))
-}
-
-pub(crate) fn valid_remote_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.chars().any(char::is_control)
-        && !id.starts_with("cirrus-staged:")
-        && !id.starts_with("cirrus-dir:")
-}
-
 struct FileId(String);
 impl dav_xml::Element for FileId {
     const NAMESPACE: &'static str = "http://owncloud.org/ns";
@@ -101,84 +230,6 @@ impl TryFrom<&dav_xml::Value> for FileId {
     fn try_from(value: &dav_xml::Value) -> Result<Self, Self::Error> {
         Ok(Self(value.as_str_of::<Self>()?.to_string()))
     }
-}
-
-/// One immediate child in an authenticated Space directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Entry {
-    name: String,
-    directory: bool,
-    size: Option<u64>,
-    modified: SystemTime,
-    id: String,
-    etag: Option<String>,
-    checksums: Vec<String>,
-}
-
-impl Entry {
-    pub(crate) fn with_name(&self, name: String) -> Self {
-        let mut entry = self.clone();
-        entry.name = name;
-        entry
-    }
-    pub(crate) fn staged_directory(name: String, id: i64) -> Self {
-        Self {
-            name,
-            directory: true,
-            size: None,
-            modified: std::time::UNIX_EPOCH,
-            id: format!("cirrus-dir:{id}"),
-            etag: None,
-            checksums: Vec::new(),
-        }
-    }
-    pub(crate) fn staged(name: String, id: i64, size: u64, staged: &str) -> Self {
-        Self {
-            name,
-            directory: false,
-            size: Some(size),
-            modified: std::time::UNIX_EPOCH,
-            id: format!("cirrus-staged:{id}"),
-            etag: Some(format!("\"cirrus-staged-{staged}\"")),
-            checksums: Vec::new(),
-        }
-    }
-    /// Original UTF-8 name of the child.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    /// Whether the child is a directory.
-    pub fn is_directory(&self) -> bool {
-        self.directory
-    }
-    /// Size of a regular file, if supplied by the server.
-    pub fn size(&self) -> Option<u64> {
-        self.size
-    }
-    /// Last modification time supplied by WebDAV.
-    pub fn modified(&self) -> SystemTime {
-        self.modified
-    }
-    /// Stable server resource identifier.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-    /// Strong representation validator, when available.
-    pub fn etag(&self) -> Option<&str> {
-        self.etag.as_deref()
-    }
-    /// Server-provided checksums, not yet independently verified.
-    pub fn checksums(&self) -> &[String] {
-        &self.checksums
-    }
-}
-
-fn valid_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && !segment.contains('/')
-        && !segment.chars().any(char::is_control)
 }
 
 fn segments(url: &Url) -> Result<Vec<String>, AccountError> {
@@ -213,7 +264,7 @@ fn segments(url: &Url) -> Result<Vec<String>, AccountError> {
                 .decode_utf8()
                 .map_err(|_| AccountError::new("DAV href is not UTF-8"))?
                 .into_owned();
-            if !valid_segment(&value) {
+            if !valid_path_segment(&value) {
                 return Err(AccountError::new("invalid DAV href segment"));
             }
             Ok(value)
@@ -221,62 +272,17 @@ fn segments(url: &Url) -> Result<Vec<String>, AccountError> {
         .collect()
 }
 
-pub(crate) fn directory_snapshot_in(
-    storage: &crate::account_storage::StorageRoot,
+fn directory_snapshot_timed_in(
+    storage: &StorageRoot,
     base: &Url,
     space: &str,
     path: &[String],
     token: &str,
     client: &Client,
+    timeout: Duration,
 ) -> Result<DirectorySnapshot, AccountError> {
-    for attempt in 0..5 {
-        match directory_snapshot_once_in(storage, base, space, path, token, client) {
-            Err(error)
-                if error.message == "directory metadata is temporarily unavailable"
-                    && attempt < 4 =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(100 << attempt));
-            }
-            result => return result,
-        }
-    }
-    Err(AccountError::new(
-        "directory metadata is temporarily unavailable",
-    ))
-}
-
-pub(crate) fn directory_snapshot_once_in(
-    storage: &crate::account_storage::StorageRoot,
-    base: &Url,
-    space: &str,
-    path: &[String],
-    token: &str,
-    client: &Client,
-) -> Result<DirectorySnapshot, AccountError> {
-    directory_snapshot_timed_in(
-        storage,
-        base,
-        space,
-        path,
-        token,
-        client,
-        std::time::Duration::from_secs(15),
-    )
-}
-
-pub(crate) fn directory_snapshot_timed_in(
-    storage: &crate::account_storage::StorageRoot,
-    base: &Url,
-    space: &str,
-    path: &[String],
-    token: &str,
-    client: &Client,
-    timeout: std::time::Duration,
-) -> Result<DirectorySnapshot, AccountError> {
-    if !valid_segment(space)
-        || path.len() > MAX_PATH_DEPTH
-        || path.iter().any(|part| !valid_segment(part))
-    {
+    // The opaque Space ID must also fit in a single DAV URL segment.
+    if !valid_path_segment(space) || !valid_logical_path(path) {
         return Err(AccountError::new("invalid Space path"));
     }
     let mut url = base
@@ -446,7 +452,7 @@ pub(crate) fn directory_snapshot_timed_in(
                 .into_iter()
                 .filter_map(|(present, name)| present.then_some(name))
                 .collect();
-                return Err(AccountError::dav_properties(
+                return Err(PropertyFailure::account_error(
                     stat.status.code.as_u16(),
                     properties,
                 ));
@@ -555,7 +561,7 @@ pub(crate) fn directory_snapshot_timed_in(
     Ok(entries)
 }
 
-pub(crate) fn read_range(
+fn read_range(
     base: &Url,
     version: &FileVersion,
     start: u64,
@@ -575,7 +581,7 @@ pub(crate) fn read_range(
             parts.push(part);
         }
     }
-    let mut response = client
+    let response = client
         .get(url)
         .bearer_auth(token)
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
@@ -620,25 +626,18 @@ pub(crate) fn read_range(
     {
         return Err(AccountError::new("invalid range response"));
     }
-    let length = end - start + 1;
-    let mut body = Vec::new();
-    response
-        .by_ref()
-        .take(length + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| AccountError::retryable_read("cannot read range response"))?;
-    if body.len() as u64 != length {
-        return Err(AccountError::new("invalid range response length"));
-    }
-    Ok(body)
+    let invalid_length = || AccountError::new("invalid range response length");
+    let length = end
+        .checked_sub(start)
+        .and_then(|span| span.checked_add(1))
+        .ok_or_else(invalid_length)?;
+    read_exact_body(response, length)
+        .map_err(|_| AccountError::retryable_read("cannot read range response"))?
+        .ok_or_else(invalid_length)
 }
 
 fn mutation_target(base: &Url, space: &str, path: &[String]) -> Result<Url, AccountError> {
-    if !valid_segment(space)
-        || path.is_empty()
-        || path.len() > 128
-        || path.iter().any(|part| !valid_segment(part))
-    {
+    if !valid_path_segment(space) || path.is_empty() || !valid_logical_path(path) {
         return Err(AccountError::new("invalid Space path"));
     }
     let mut url = base
@@ -656,64 +655,69 @@ fn mutation_target(base: &Url, space: &str, path: &[String]) -> Result<Url, Acco
     Ok(url)
 }
 
-pub(crate) fn put_file(
+fn mutation_outcome(status: reqwest::StatusCode) -> MutationOutcome {
+    // Non-acknowledging responses must not trigger token refresh or a replay.
+    match status.as_u16() {
+        code @ (200 | 201 | 204) => MutationOutcome::Acknowledged(code),
+        409 | 412 => MutationOutcome::PreconditionRejected,
+        401 | 408 | 429 => MutationOutcome::Unconfirmed,
+        400..=499 => MutationOutcome::Rejected,
+        _ => MutationOutcome::Unconfirmed,
+    }
+}
+
+fn put_file(
     base: &Url,
     space: &str,
     path: &[String],
     token: &str,
     client: &Client,
-    body: reqwest::blocking::Body,
-    etag: Option<&str>,
-) -> Result<reqwest::StatusCode, AccountError> {
+    body: WriteBody,
+    condition: WriteCondition<'_>,
+) -> Result<MutationOutcome, AccountError> {
     let url = mutation_target(base, space, path)?;
     let mut request = client
         .put(url)
         .bearer_auth(token)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
-    request = if let Some(etag) = etag {
-        request.header(reqwest::header::IF_MATCH, etag)
-    } else {
-        request.header(reqwest::header::IF_NONE_MATCH, "*")
+    request = match condition {
+        WriteCondition::Create => request.header(reqwest::header::IF_NONE_MATCH, "*"),
+        WriteCondition::Replace(etag) => request.header(reqwest::header::IF_MATCH, etag),
     };
     request
-        .body(body)
+        .body(reqwest::blocking::Body::sized(body.reader, body.length))
         .send()
-        .map(|response| response.status())
+        .map(|response| mutation_outcome(response.status()))
         .map_err(|error| AccountError::uncertain_upload(&error))
 }
 
-pub(crate) fn namespace_request(
+fn namespace_request(
     base: &Url,
     space: &str,
     path: &[String],
     token: &str,
     client: &Client,
-    mkdir: bool,
-    etag: Option<&str>,
-) -> Result<reqwest::StatusCode, AccountError> {
+    change: NamespaceChange<'_>,
+) -> Result<MutationOutcome, AccountError> {
     let url = mutation_target(base, space, path)?;
-    let method = if mkdir {
-        reqwest::Method::from_bytes(b"MKCOL")
-            .map_err(|_| AccountError::new("cannot prepare DAV request"))?
-    } else {
-        reqwest::Method::DELETE
-    };
-    let mut request = client.request(method, url).bearer_auth(token);
-    request = if mkdir {
-        request.header(reqwest::header::IF_NONE_MATCH, "*")
-    } else {
-        request.header(
-            reqwest::header::IF_MATCH,
-            etag.ok_or_else(|| AccountError::new("delete lacks a base ETag"))?,
-        )
+    let request = match change {
+        NamespaceChange::CreateDirectory => client
+            .request(
+                reqwest::Method::from_bytes(b"MKCOL")
+                    .map_err(|_| AccountError::new("cannot prepare DAV request"))?,
+                url,
+            )
+            .header(reqwest::header::IF_NONE_MATCH, "*"),
+        NamespaceChange::Delete(etag) => client.delete(url).header(reqwest::header::IF_MATCH, etag),
     };
     request
+        .bearer_auth(token)
         .send()
-        .map(|response| response.status())
+        .map(|response| mutation_outcome(response.status()))
         .map_err(|error| AccountError::request("namespace operation outcome is uncertain", &error))
 }
 
-pub(crate) fn move_directory(
+fn move_directory(
     base: &Url,
     space: &str,
     paths: (&[String], &[String]),
@@ -721,7 +725,7 @@ pub(crate) fn move_directory(
     client: &Client,
     etag: &str,
     replace: bool,
-) -> Result<reqwest::StatusCode, AccountError> {
+) -> Result<MutationOutcome, AccountError> {
     let source = mutation_target(base, space, paths.0)?;
     let destination = mutation_target(base, space, paths.1)?;
     let method = reqwest::Method::from_bytes(b"MOVE")
@@ -733,13 +737,19 @@ pub(crate) fn move_directory(
         .header("Overwrite", if replace { "T" } else { "F" })
         .header(reqwest::header::IF_MATCH, etag)
         .send()
-        .map(|response| response.status())
+        .map(|response| mutation_outcome(response.status()))
         .map_err(|error| AccountError::request("directory move outcome is uncertain", &error))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Url, mutation_target};
+    use std::io::{BufRead, BufReader, Cursor, Read, Write};
+    use std::net::TcpListener;
+
+    use super::{
+        Client, Duration, MutationOutcome, Url, WriteBody, WriteCondition, mutation_target,
+        opencloud_storage,
+    };
 
     #[test]
     fn mutation_target_encodes_segments_and_rejects_invalid_depth() {
@@ -760,5 +770,57 @@ mod tests {
                 path.len()
             );
         }
+    }
+
+    #[test]
+    fn conditional_put_streams_exact_body_and_reports_precondition_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let payload = b"staged bytes";
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(
+                    reader.read_line(&mut headers).unwrap(),
+                    0,
+                    "missing PUT headers"
+                );
+            }
+            assert!(headers.starts_with("PUT /dav/spaces/space/target%20file HTTP/1.1\r\n"));
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains("\r\nif-match: \"original\"\r\n"));
+            assert!(!headers.contains("\r\nif-none-match:"));
+            assert!(headers.contains("\r\nauthorization: bearer disposable-token\r\n"));
+            assert!(headers.contains(&format!("\r\ncontent-length: {}\r\n", payload.len())));
+            let mut received = [0; 12];
+            reader.read_exact(&mut received).unwrap();
+            assert_eq!(&received, payload);
+            socket
+                .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let backend = opencloud_storage(&base, "disposable-token", &client);
+        let body = WriteBody::new(Cursor::new(payload), payload.len() as u64);
+        let outcome = backend.put_file(
+            "space",
+            &["target file".into()],
+            body,
+            WriteCondition::Replace("\"original\""),
+        );
+        assert!(matches!(
+            outcome.unwrap(),
+            MutationOutcome::PreconditionRejected
+        ));
+        server.join().unwrap();
     }
 }

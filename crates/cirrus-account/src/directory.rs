@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 
 use crate::account_storage::StorageRoot;
+use crate::storage_backend::{MAX_ENTRIES, MAX_METADATA, strong_etag, valid_remote_id};
 use crate::{AccountError, Entry};
 
 const PAGE: usize = 32;
@@ -282,9 +283,7 @@ impl DirectorySnapshot {
     pub(crate) fn insert(&mut self, entry: &Entry) -> Result<(), AccountError> {
         let encoded = serde_json::to_string(entry).map_err(|_| unavailable())?;
         let state = self.unique()?;
-        if state.count >= crate::dav::MAX_ENTRIES
-            || state.bytes + encoded.len() + 1 > crate::dav::MAX_METADATA
-        {
+        if state.count >= MAX_ENTRIES || state.bytes + encoded.len() + 1 > MAX_METADATA {
             return Err(AccountError::new("directory metadata exceeds its bound"));
         }
         state
@@ -330,7 +329,7 @@ impl DirectorySnapshot {
             .map_err(|_| unavailable())?;
         if encoded
             .as_ref()
-            .is_some_and(|json| json.len() > crate::dav::MAX_METADATA)
+            .is_some_and(|json| json.len() > MAX_METADATA)
         {
             return Err(unavailable());
         }
@@ -366,7 +365,7 @@ impl DirectorySnapshot {
     pub(crate) fn finish_pending(&mut self) -> Result<(), AccountError> {
         let state = self.unique()?;
         let (count, bytes): (usize,usize) = state.conn.query_row("SELECT count(*),coalesce(sum(length(CAST(entry AS BLOB))+1),0)+2 FROM (SELECT entry FROM entries WHERE name NOT IN (SELECT name FROM pending) UNION ALL SELECT entry FROM pending WHERE entry IS NOT NULL)", [], |row| Ok((row.get(0)?,row.get(1)?))).map_err(|_| unavailable())?;
-        if count > crate::dav::MAX_ENTRIES || bytes > crate::dav::MAX_METADATA {
+        if count > MAX_ENTRIES || bytes > MAX_METADATA {
             return Err(AccountError::new("directory metadata exceeds its bound"));
         }
         state.conn.execute_batch("DELETE FROM entries WHERE name IN (SELECT name FROM pending); INSERT INTO entries(name,entry) SELECT name,entry FROM pending WHERE entry IS NOT NULL ORDER BY name; DROP TABLE pending;").map_err(|_| unavailable())?;
@@ -376,7 +375,7 @@ impl DirectorySnapshot {
     }
 
     pub(crate) fn set_remote_parent(&mut self, id: &str, etag: &str) -> Result<(), AccountError> {
-        if !crate::dav::valid_remote_id(id) || !crate::dav::strong_etag(etag) {
+        if !valid_remote_id(id) || !strong_etag(etag) {
             return Err(AccountError::new("directory self version unavailable"));
         }
         let state = self.unique()?;

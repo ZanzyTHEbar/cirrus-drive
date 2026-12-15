@@ -411,6 +411,7 @@ def child(root):
             env["CIRRUS_TEST_READ_ENGINE_PLAN_WINDOW"] = str(root / "read-engine-plan")
         if walk_recheck:
             env["CIRRUS_TEST_WALK_RECHECK"] = "1"
+            env["CIRRUS_TEST_WRITE_OPEN_WINDOW"] = str(root / "denied-write-open")
         with (root / (runtime + "-daemon.log")).open("w") as log:
             process = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=log)
         daemons[runtime] = process
@@ -791,7 +792,7 @@ def child(root):
             elapsed = time.monotonic() - started
             assert dav_paths.count(base) == 1, dav_paths
             assert len(dav_paths) == len(expected_dirs) + 1, dav_paths
-            assert dav_parallel[1] >= 2, "metadata requests did not overlap"
+            assert dav_parallel[1] == 1, "startup sent speculative directory requests in parallel"
             print(f"PASS: {len(expected_dirs)} unopened directories persisted in {elapsed:.2f}s, "
                   f"peak {dav_parallel[1]} concurrent DAV requests; root fetched once", flush=True)
             baseline = len(dav_paths)
@@ -853,13 +854,38 @@ def child(root):
             state["deny_directory"] = denied
             dav_paths.clear()
             require(cli("one", "--mount-space", url, "space", mountpoint), "mounting denial fixture")
-            # A subsequent root proves the previous pass drained its frontier.
-            # Require a complete maintenance pass, not just time spent idle.
-            wait_for(lambda: dav_paths.count(base) >= 3, "maintenance did not complete", 30)
+            wait_for(lambda: denied in dav_paths, "warmup did not reach the denied directory", 15)
             sibling = base + wide[0] + "/"
-            assert dav_paths.count(sibling) >= 2, "denial prevented sibling warmup"
-            assert dav_paths.count(denied) == 1, ("background retried HTTP 403", dav_paths)
+            time.sleep(5)  # Cover more than two scheduler turns and the shortened walk refresh age.
+            assert dav_paths == [base, base + "folder/", base + "folder/branch/", denied], dav_paths
             assert retained_leaf() == old_leaf, "denial modified retained directory data"
+
+            # Hold the existing-file OPEN after lookup, so only its write-source
+            # verification sees this new refusal. No editor or real data involved.
+            item = mountpoint / "item.txt"
+            marker = root / "denied-write-open"
+            marker.touch()
+            attempt = subprocess.Popen([sys.executable, "-c", """
+import os, sys
+try:
+    os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC))
+except OSError as error:
+    sys.exit(error.errno)
+""", str(item)])
+            before = len(dav_paths)
+            try:
+                wait_for(lambda: marker.with_suffix(".waiting").exists(),
+                         "writable OPEN did not reach the verification boundary", 5)
+                state["deny_directory"] = base
+                marker.unlink()
+                assert attempt.wait(timeout=10) == errno.EACCES, "writable OPEN did not preserve EACCES"
+                assert dav_paths[before:] == [base], dav_paths
+            finally:
+                marker.unlink(missing_ok=True)
+                stop_process(attempt)
+            state["deny_directory"] = denied
+            assert "item.txt" in os.listdir(mountpoint), "unrelated explicit retry was blocked"
+            assert item.read_bytes() == state["content"], "failed truncating open changed the original"
 
             try:
                 os.listdir(leaf)
@@ -868,17 +894,17 @@ def child(root):
             else:
                 raise AssertionError("still-denied explicit listing was served from cache")
             assert dav_paths.count(denied) == 2, ("explicit listing did not retry once", dav_paths)
-            passes = dav_paths.count(base)
-            wait_for(lambda: dav_paths.count(base) >= passes + 2,
-                     "maintenance did not complete after failed explicit access", 30)
-            assert dav_paths.count(denied) == 2, ("failed explicit retry lifted suppression", dav_paths)
+            paused = list(dav_paths)
+            time.sleep(5)
+            assert dav_paths == paused and sibling not in dav_paths, (
+                "unrelated success or failed explicit retry lifted the pause", dav_paths)
 
             state["deny_directory"] = None
             assert os.listdir(leaf) == ["deep.txt"], "validated explicit retry did not recover"
-            wait_for(lambda: dav_paths.count(denied) >= 4,
-                     "recovered directory did not resume background warmup", 25)
-            print("PASS: root 403 refused mount, warmup skipped denied branch across passes, "
-                  "sibling warmed, explicit EACCES retried and recovery resumed warmup", flush=True)
+            wait_for(lambda: sibling in dav_paths and dav_paths.count(denied) >= 4,
+                     "validated recovery did not resume whole-Space warmup", 25)
+            print("PASS: directory 403 paused speculative DAV across the mount; explicit recovery "
+                  "resumed whole-Space warmup; denied truncating OPEN retained the original bytes", flush=True)
             require(cli("one", "--unmount-space", url, "space"), "unmounting denial fixture")
             require(cli("one", "--stop"), "stopping denial fixture daemon")
             assert daemons["one"].wait(timeout=5) == 0

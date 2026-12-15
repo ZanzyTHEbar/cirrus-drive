@@ -5,7 +5,8 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{MountBinding, dav, offline};
+use crate::storage_backend::{strong_etag, valid_remote_id};
+use crate::{MountBinding, offline};
 
 pub(crate) const DDL: &str = "
 CREATE TABLE fp_domains(domain TEXT PRIMARY KEY, instance TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, space TEXT NOT NULL, epoch TEXT NOT NULL, nextseq INTEGER NOT NULL);
@@ -426,9 +427,7 @@ impl Catalog {
             )?;
             if !item.directory
                 || !observed.get(&item.name)?.is_some_and(|entry| {
-                    entry.is_directory()
-                        && dav::valid_remote_id(entry.id())
-                        && entry.id() == item.remote
+                    entry.is_directory() && valid_remote_id(entry.id()) && entry.id() == item.remote
                 })
             {
                 return Err(Error::Unavailable);
@@ -460,7 +459,7 @@ impl Catalog {
             Some((&self.binding.issuer, &self.binding.subject)),
         )?;
         let entry = entries.get(name)?.ok_or(Error::Unavailable)?;
-        if !dav::valid_remote_id(entry.id())
+        if !valid_remote_id(entry.id())
             || entry.id() != saved.remote
             || entry.is_directory() != saved.directory
         {
@@ -587,7 +586,7 @@ impl Catalog {
                     // Local staging is not a server identity. The disappearance
                     // check below also refuses replacing a published remote item
                     // with a local overlay, rather than exposing underlying bytes.
-                    if !dav::valid_remote_id(entry.id()) {
+                    if !valid_remote_id(entry.id()) {
                         continue;
                     }
                     if !safe(entry.id())
@@ -597,8 +596,7 @@ impl Catalog {
                         || entry.etag().is_some_and(|e| !safe(e))
                         || entry.size().is_some_and(|size| size > i64::MAX as u64)
                         || (!entry.is_directory()
-                            && (!entry.etag().is_some_and(dav::strong_etag)
-                                || entry.size().is_none()))
+                            && (!entry.etag().is_some_and(strong_etag) || entry.size().is_none()))
                     {
                         return Err(Error::Unavailable);
                     }

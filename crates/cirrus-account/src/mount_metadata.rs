@@ -8,8 +8,9 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
-    AccountError, Accounts, DirectorySnapshot, MountBinding, ReadPermit, bound_space, dav, offline,
+    AccountError, Accounts, DirectorySnapshot, MountBinding, ReadPermit, bound_space, offline,
 };
+use crate::storage_backend::{MAX_PATH_DEPTH, MetadataMode, valid_remote_id};
 
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const REFRESH_AGE: Duration = Duration::from_secs(5 * 60);
@@ -26,13 +27,26 @@ fn walk_refresh_age() -> Duration {
 
 /// A refusal observed before a validated explicit retry, never a reusable authorization.
 #[derive(Debug)]
-pub struct MountDirectoryDenial(Arc<()>);
+pub struct MountDirectoryDenial {
+    exact: Option<Arc<()>>,
+    unbound: Option<Arc<()>>,
+}
 
 // Only actual 403s allocate entries. Do not expire or evict them under pressure:
 // that would retry a known refusal. State costs one entry per distinct denied
 // binding, is released on recovery or unmount, and is never persisted.
 #[derive(Default)]
-pub(crate) struct DirectoryDenials(HashMap<Vec<String>, HashMap<String, Arc<()>>>);
+pub(crate) struct DirectoryDenials {
+    paths: HashMap<Vec<String>, DeniedPath>,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct DeniedPath {
+    identities: HashMap<String, Arc<()>>,
+    // File verification observes the parent by path but may not know its ID.
+    unbound: Option<Arc<()>>,
+}
 
 impl MountBinding {
     pub(super) fn directory_denial(
@@ -40,28 +54,48 @@ impl MountBinding {
         remote: &[String],
         id: &str,
     ) -> Option<MountDirectoryDenial> {
-        self.directory_denials
+        let denials = self
+            .directory_denials
             .lock()
-            .expect("mount directory denial state poisoned")
-            .0
-            .get(remote)?
-            .get(id)
-            .map(|marker| MountDirectoryDenial(Arc::clone(marker)))
+            .expect("mount directory denial state poisoned");
+        let path = denials.paths.get(remote)?;
+        let exact = path.identities.get(id).cloned();
+        let unbound = path.unbound.clone();
+        (exact.is_some() || unbound.is_some()).then_some(MountDirectoryDenial { exact, unbound })
     }
 
-    /// Whether an exact canonical remote path and directory identity is denied.
+    /// Whether this directory has a refusal for its remote path and identity.
     pub fn directory_denied(&self, remote: &[String], id: &str) -> bool {
         self.directory_denial(remote, id).is_some()
     }
 
-    pub(super) fn record_directory_denial(&self, remote: &[String], id: &str) {
-        self.directory_denials
+    pub(super) fn record_directory_denial(&self, remote: &[String], id: Option<&str>) {
+        let mut denials = self
+            .directory_denials
             .lock()
-            .expect("mount directory denial state poisoned")
-            .0
-            .entry(remote.to_vec())
-            .or_default()
-            .insert(id.to_owned(), Arc::new(()));
+            .expect("mount directory denial state poisoned");
+        denials.epoch = denials.epoch.wrapping_add(1);
+        let path = denials.paths.entry(remote.to_vec()).or_default();
+        if let Some(id) = id {
+            path.identities.insert(id.to_owned(), Arc::new(()));
+        } else {
+            path.unbound = Some(Arc::new(()));
+        }
+    }
+
+    /// Whether this mount has any unresolved explicit directory refusals.
+    pub fn background_metadata_paused(&self) -> bool {
+        self.background_metadata_epoch().is_none()
+    }
+
+    // Recheck at each speculative DAV admission. An older operation cannot
+    // continue its request sequence even if a foreground retry has recovered.
+    pub(super) fn background_metadata_epoch(&self) -> Option<u64> {
+        let denials = self
+            .directory_denials
+            .lock()
+            .expect("mount directory denial state poisoned");
+        denials.paths.is_empty().then_some(denials.epoch)
     }
 
     /// Admit directory publication unless denied. Only an explicit validated
@@ -76,18 +110,27 @@ impl MountBinding {
             .directory_denials
             .lock()
             .expect("mount directory denial state poisoned");
-        let Some(ids) = denials.0.get_mut(remote) else {
+        let Some(path) = denials.paths.get_mut(remote) else {
             return true;
         };
-        let Some(current) = ids.get(id) else {
-            return true;
+        let matches = |current: Option<&Arc<()>>, previous: Option<&Arc<()>>| {
+            current.is_none_or(|current| {
+                previous.is_some_and(|previous| Arc::ptr_eq(current, previous))
+            })
         };
-        if recovery.is_none_or(|previous| !Arc::ptr_eq(current, &previous.0)) {
+        if !matches(
+            path.identities.get(id),
+            recovery.and_then(|denial| denial.exact.as_ref()),
+        ) || !matches(
+            path.unbound.as_ref(),
+            recovery.and_then(|denial| denial.unbound.as_ref()),
+        ) {
             return false;
         }
-        ids.remove(id);
-        if ids.is_empty() {
-            denials.0.remove(remote);
+        path.identities.remove(id);
+        path.unbound = None;
+        if path.identities.is_empty() {
+            denials.paths.remove(remote);
         }
         true
     }
@@ -183,10 +226,10 @@ impl MountMetadataWalk {
             }
             for (cookie, child) in page {
                 after = cookie;
-                if !child.is_directory() || !dav::valid_remote_id(child.id()) {
+                if !child.is_directory() || !valid_remote_id(child.id()) {
                     continue;
                 }
-                if depth > dav::MAX_PATH_DEPTH {
+                if depth > MAX_PATH_DEPTH {
                     self.incomplete = true;
                     continue;
                 }
@@ -310,7 +353,11 @@ impl Accounts {
         if binding.is_offline() || !walk.ready() {
             return Ok(false);
         }
+        let Some(denial_epoch) = binding.background_metadata_epoch() else {
+            return Ok(false);
+        };
         let available = || alive.load(Ordering::Acquire) && !self.background_yield_requested();
+        let admitted = || available() && binding.background_metadata_epoch() == Some(denial_epoch);
         if !available() {
             return Ok(false);
         }
@@ -351,7 +398,9 @@ impl Accounts {
                 .lock()
                 .map_err(|_| AccountError::new("read state is unavailable"))?;
             let mut count = 3usize.saturating_sub(*active).min(walk.pending.len());
-            if walk.single {
+            // Serial startup gives each response a chance to stop the frontier
+            // before a sibling is admitted, and releases the turn between calls.
+            if walk.initial || walk.single {
                 count = count.min(1);
             }
             if count == 0 {
@@ -365,10 +414,6 @@ impl Accounts {
             let mut flights = Vec::with_capacity(count);
             for target in walk.pending.iter().rev().take(count) {
                 let path = target.components();
-                if binding.directory_denied(&path, &target.id) {
-                    requests.push((target.clone(), path, false, true));
-                    continue;
-                }
                 let Some(flight) = self.claim_mount_browse(mount, &path, Duration::ZERO)? else {
                     return Ok(false);
                 };
@@ -382,48 +427,45 @@ impl Accounts {
                         &path,
                         &target.id,
                     )?;
-                requests.push((target.clone(), path, eligible, false));
+                requests.push((target.clone(), path, eligible));
             }
             let results = std::thread::scope(|scope| {
                 let mut workers = Vec::with_capacity(count);
-                for (target, path, eligible, _) in &requests {
+                for (target, path, eligible) in &requests {
                     let session = &session;
                     workers.push(eligible.then(|| {
                         scope.spawn(move || {
-                            if binding.directory_denied(path, &target.id) {
-                                return Err(AccountError::directory_forbidden());
+                            if !admitted() {
+                                return None;
                             }
-                            let result = dav::directory_snapshot_timed_in(
+                            let result = session.backend.directory_snapshot(
                                 &session.root,
-                                &session.base,
                                 space,
                                 path,
-                                &session.account.access_token,
-                                &session.client,
-                                BACKGROUND_DAV_TIMEOUT,
+                                MetadataMode::Timed(BACKGROUND_DAV_TIMEOUT),
                             );
                             if result
                                 .as_ref()
                                 .is_err_and(AccountError::is_directory_forbidden)
                             {
-                                binding.record_directory_denial(path, &target.id);
+                                binding.record_directory_denial(path, Some(&target.id));
                             }
-                            result
+                            Some(result)
                         })
                     }));
                 }
                 workers
                     .into_iter()
                     .map(|worker| {
-                        worker.map(|worker| {
+                        worker.and_then(|worker| {
                             worker.join().unwrap_or_else(|_| {
-                                Err(AccountError::new("background DAV worker panicked"))
+                                Some(Err(AccountError::new("background DAV worker panicked")))
                             })
                         })
                     })
                     .collect::<Vec<_>>()
             });
-            if !available()
+            if !admitted()
                 || self.metadata_generation() != generation
                 || self
                     .read_session
@@ -446,11 +488,8 @@ impl Accounts {
             let mut records = Vec::with_capacity(count);
             let mut rejected = Vec::new();
             let mut failed = None;
-            for ((target, path, _, skipped), result) in requests.iter().zip(results) {
+            for ((target, path, _), result) in requests.iter().zip(results) {
                 match result {
-                    None if *skipped => {}
-                    Some(Err(error)) if error.is_directory_forbidden() => {}
-                    Some(Ok(_)) if binding.directory_denied(path, &target.id) => {}
                     Some(Ok(entries))
                         if target.id.is_empty() || entries.matches_parent(&target.id)? =>
                     {
@@ -487,7 +526,7 @@ impl Accounts {
                 &rows,
                 &rejected,
                 &epoch,
-                || available() && self.metadata_generation() == generation,
+                || admitted() && self.metadata_generation() == generation,
             ) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

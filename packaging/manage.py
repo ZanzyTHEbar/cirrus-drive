@@ -165,10 +165,8 @@ def install(args):
         capability = subprocess.run([str(sources[key]), "--lab-capabilities"], capture_output=True, text=True, timeout=10)
         if capability.returncode != 2:
             raise ValueError("refusing fault-injection or incompatible Cirrus executable; rebuild without the feature")
-    service = (HERE / "cirrus-drive.service").read_text()
     daemon = str(prefix / "bin/cirrus-daemon")
     start = f"{prefix}/bin/cirrus-drive-service"
-    desktop = (HERE / "cirrus-drive.desktop").read_text().replace("Exec=cirrus-ui\n", f"Exec={prefix}/bin/cirrus-ui\n")
     contents = {key: path.read_bytes() for key, path in sources.items()}
     modes = {key: 0o755 for key in sources}
     release_root = None
@@ -186,9 +184,7 @@ def install(args):
         start += f" --release-root {logical_root}"
         # Stopping must not depend on the health or presence of a selected CLI.
         daemon = str(bootstrap["bootstrap_cli"])
-    service = service.replace("ExecStart=cirrus-drive-service\n", f"ExecStart={start}\n")
-    service = service.replace("cirrus-daemon --stop", f"{daemon} --stop")
-    contents.update(service=service.encode(), desktop=desktop.encode())
+    contents.update(render_templates(prefix, start, daemon))
     contents.update({"notice:" + name: data for name, data in notices.items()})
     if manifest.exists() or manifest.is_symlink() or any(path.exists() or path.is_symlink() for path in targets.values()):
         raise ValueError("installation target already exists; no existing files were replaced")
@@ -216,6 +212,14 @@ def install(args):
             path.rmdir()
         raise
     print("installed user artifacts; enable the user service explicitly if desired")
+
+
+def render_templates(prefix, start, daemon):
+    service = (HERE / "cirrus-drive.service").read_text()
+    service = service.replace("ExecStart=cirrus-drive-service\n", f"ExecStart={start}\n")
+    service = service.replace("cirrus-daemon --stop", f"{daemon} --stop")
+    desktop = (HERE / "cirrus-drive.desktop").read_text().replace("Exec=cirrus-ui\n", f"Exec={prefix}/bin/cirrus-ui\n")
+    return {"service": service.encode(), "desktop": desktop.encode()}
 
 
 def stage_release(source, directory):
@@ -399,10 +403,7 @@ def stop_daemon(daemon, dest, home):
         raise ValueError("mount recovery record exists; inspect it before uninstalling")
 
 
-def uninstall(args):
-    if args:
-        raise ValueError("usage: uninstall.sh")
-    home, prefix, dest, physical, targets, manifest = locations()
+def installed_record(prefix, physical, targets, manifest, *, extra=None, signed=True):
     if not regular(manifest):
         raise ValueError("installation manifest is missing or unsafe")
     record = json.loads(manifest.read_text())
@@ -413,14 +414,26 @@ def uninstall(args):
     if "service_binary" not in record:
         targets.pop("service_binary")
     if "release_trust" in record:
+        if not signed:
+            raise ValueError("signed managed installation; use its own maintenance procedure")
         _, managed = release_locations(prefix, physical)
         targets.update(managed)
+    if extra and extra.keys() & record.keys():
+        targets.update(extra)
     targets.update(notice_targets(prefix, physical, [key.removeprefix("notice:") for key in record if key.startswith("notice:")]))
     if set(record) != set(targets):
         raise ValueError("unrecognized installation manifest")
     for key, path in targets.items():
-        if not regular(path) or digest(path.read_bytes()) != record[key]:
+        if not regular(path) or file_digest(path) != record[key]:
             raise ValueError(f"installed {key} changed or is missing; no files removed")
+    return record
+
+
+def uninstall(args):
+    if args:
+        raise ValueError("usage: uninstall.sh")
+    home, prefix, dest, physical, targets, manifest = locations()
+    record = installed_record(prefix, physical, targets, manifest)
     stop_daemon(targets.get("bootstrap_cli", targets["daemon"]), dest, home)
     for path in targets.values():
         path.unlink()

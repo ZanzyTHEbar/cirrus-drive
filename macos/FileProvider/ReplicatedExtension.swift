@@ -2,8 +2,7 @@ import FileProvider
 import Foundation
 import UniformTypeIdentifiers
 
-// Source module only: no bundle identity, signing, installation, domain
-// registration or entitlements are invented by this target.
+// Keep the Objective-C name in sync with NSExtensionPrincipalClass.
 @objc(CirrusReplicatedExtension)
 final class ReplicatedExtension: NSObject, NSFileProviderReplicatedExtension {
     private let worker: SwiftProviderWorker
@@ -15,10 +14,10 @@ final class ReplicatedExtension: NSObject, NSFileProviderReplicatedExtension {
         let values = Bundle(for: ReplicatedExtension.self)
             .object(forInfoDictionaryKey: "CirrusRetainedStorage") as? [String: String]
         let config: ProviderConfiguration?
-        if let values, let app = values["appGroup"], let keychain = values["keychainGroup"],
+        if let values, let app = values["appGroup"], let keychain = values["keychainGroup"], app != keychain,
            Set(values.keys) == ["appGroup", "keychainGroup"],
            [app, keychain].allSatisfy({
-               !$0.isEmpty && $0.utf8.count <= 4096 &&
+               !$0.isEmpty && !$0.contains("$(") && $0.utf8.count <= 4096 &&
                !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
            }) {
             config = ProviderConfiguration(appGroup: app, keychainGroup: keychain)

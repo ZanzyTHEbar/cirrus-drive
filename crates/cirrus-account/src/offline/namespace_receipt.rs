@@ -151,16 +151,16 @@ pub(crate) fn record(
     owner: (&str, &str),
     operation: &NamespaceOperation,
     rebase: Option<&NamespaceOperation>,
-    status: reqwest::StatusCode,
+    status: u16,
 ) -> Result<(), AccountError> {
-    if !successful(status.as_u16()) {
+    if !successful(status) {
         return Err(unavailable());
     }
     validate_rebase(operation, rebase)?;
     let (root_device, root_inode) = root_identity(root)?;
     let snapshot = serde_json::to_string(&Acknowledgement {
         namespace_receipt_version: 2,
-        http_status: status.as_u16(),
+        http_status: status,
         root_device,
         root_inode,
         instance: instance.to_owned(),
@@ -382,7 +382,7 @@ mod acceptance {
             (issuer, subject),
             &operations[2],
             None,
-            reqwest::StatusCode::NO_CONTENT,
+            204,
         )
         .unwrap();
         let conn = database_in(&root).unwrap();

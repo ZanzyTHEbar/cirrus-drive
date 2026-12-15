@@ -83,10 +83,10 @@ fn explicit_mount_start_requires_initial_transport_and_exact_retained_proof() {
     let (base, listener) = loopback("https");
     drop(listener);
     let instance = base.as_str();
-    let mut session = ReadSession {
-        root: root.clone(),
-        base: base.clone(),
-        account: AccountData {
+    let mut session = ReadSession::opencloud(
+        root.clone(),
+        base.clone(),
+        AccountData {
             instance: instance.into(),
             issuer: instance.into(),
             client_id: "client".into(),
@@ -98,8 +98,8 @@ fn explicit_mount_start_requires_initial_transport_and_exact_retained_proof() {
             expires_at: now.as_secs() + 600,
             refresh_in_progress: false,
         },
-        client: http::client(None).unwrap(),
-    };
+        http::client(None).unwrap(),
+    );
     let failure = |session: &mut ReadSession, space| {
         accounts
             .mount_start(session, space, no_refresh)
@@ -258,7 +258,7 @@ fn explicit_mount_start_requires_initial_transport_and_exact_retained_proof() {
 }
 
 #[test]
-fn denied_parent_blocks_speculative_cache_hit_but_not_foreground_verification() {
+fn denied_sibling_blocks_speculative_cache_hit_but_not_foreground_verification() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let path = std::env::temp_dir().join(format!("ra-{}-{}", std::process::id(), now.as_nanos()));
     DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -270,10 +270,10 @@ fn denied_parent_blocks_speculative_cache_hit_but_not_foreground_verification() 
 
     let (base, listener) = loopback("https");
     let instance = base.to_string();
-    let session = Arc::new(ReadSession {
-        root: root.clone(),
-        base: base.clone(),
-        account: AccountData {
+    let session = Arc::new(ReadSession::opencloud(
+        root.clone(),
+        base.clone(),
+        AccountData {
             instance: instance.clone(),
             issuer: instance.clone(),
             client_id: "client".into(),
@@ -285,8 +285,8 @@ fn denied_parent_blocks_speculative_cache_hit_but_not_foreground_verification() 
             expires_at: now.as_secs() + 600,
             refresh_in_progress: false,
         },
-        client: http::client(None).unwrap(),
-    });
+        http::client(None).unwrap(),
+    ));
     offline::bind_identity_in(&root, &instance, &instance, "owner").unwrap();
     let binding = explicit_space_binding(&session, SPACE, None);
     let parent = ["parent".to_owned()];
@@ -315,11 +315,31 @@ fn denied_parent_blocks_speculative_cache_hit_but_not_foreground_verification() 
     *accounts.read_session.lock().unwrap() = Some(session);
 
     let generation = accounts.metadata_generation();
-    binding.record_directory_denial(&parent, parent_id);
+    binding.record_directory_denial(&["sibling".into()], Some("sibling-id"));
+    assert!(binding.admit_directory_publication(&parent, parent_id, None));
+    let alive = AtomicBool::new(true);
+    assert!(
+        !accounts
+            .warm_mount_metadata(&binding, "mount", &alive, &mut MountMetadataWalk::new(None))
+            .unwrap()
+    );
+    assert!(
+        accounts
+            .refresh_mount_directory(
+                &binding,
+                &parent,
+                parent_id,
+                &alive,
+                ("mount:0", &parent),
+                (&[], &[]),
+            )
+            .unwrap()
+            .is_none()
+    );
     assert!(
         accounts
             .read_range_ahead(&binding, &version, 0, 5, parent_id)
-            .is_err_and(|error| error.is_directory_forbidden())
+            .is_err_and(|error| error.message == "mounted background metadata is paused")
     );
     assert_eq!(accounts.metadata_generation(), generation);
     listener.set_nonblocking(true).unwrap();

@@ -130,6 +130,7 @@ impl NamespaceRefresh {
     /// Whether a metadata-only warmup batch is ready for admission.
     pub fn walk_ready(&self) -> bool {
         !self.drive.space.is_offline()
+            && !self.drive.space.background_metadata_paused()
             && self.alive.load(Ordering::Acquire)
             && self.walk.lock().is_ok_and(|walk| walk.ready())
     }
@@ -163,6 +164,7 @@ impl NamespaceRefresh {
     /// Definitive binding loss disables the prior browse view.
     pub fn refresh_one(&self) -> io::Result<()> {
         if self.drive.space.is_offline()
+            || self.drive.space.background_metadata_paused()
             || !self.alive.load(Ordering::Acquire)
             || self.drive.accounts.background_yield_requested()
         {
@@ -2763,7 +2765,10 @@ impl Drive {
     }
 
     fn read_ahead(&self, ino: INodeNo, version: &FileVersion, offset: u64) {
-        if version.id().starts_with("cirrus-staged:") || offset >= version.size() {
+        if version.id().starts_with("cirrus-staged:")
+            || offset >= version.size()
+            || self.space.background_metadata_paused()
+        {
             return;
         }
         let parent_id = self.state.lock().ok().and_then(|state| {
@@ -2871,7 +2876,13 @@ impl Drive {
         let version = self
             .accounts
             .mount_open_file(&self.instance, &self.space, &node.path, &node.resource_id)
-            .map_err(|_| Errno::EIO)?;
+            .map_err(|error| {
+                if error.is_directory_forbidden() {
+                    Errno::EACCES
+                } else {
+                    Errno::EIO
+                }
+            })?;
         if preserve
             && (version.id() != node.resource_id
                 || Some(version.etag()) != node.etag.as_deref()
@@ -3585,9 +3596,13 @@ impl Filesystem for Drive {
             }
             let version = match &version {
                 Ok(version) => version.clone(),
-                Err(_) => {
+                Err(error) => {
                     state.invalidate_id(&node.resource_id, &mut retired_ranges);
-                    return Err(Errno::EIO);
+                    return Err(if writable && error.is_directory_forbidden() {
+                        Errno::EACCES
+                    } else {
+                        Errno::EIO
+                    });
                 }
             };
             if state.files.len() >= MAX_HANDLES {

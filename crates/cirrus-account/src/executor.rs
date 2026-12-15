@@ -11,9 +11,12 @@ use crate::account_storage::StorageRoot;
 use rusqlite::{OptionalExtension, params};
 use serde::{Serialize, de::DeserializeSeed};
 
+use crate::storage_backend::{
+    MetadataMode, MutationOutcome, NamespaceChange, WriteBody, WriteCondition,
+};
 use crate::{
     AccountError, Accounts, ActiveWrite, DirectorySnapshot, Entry, FileVersion, ReadSession,
-    WriteTurnOutcome, dav, offline, sync,
+    WriteTurnOutcome, offline, sync,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +43,20 @@ pub(crate) fn namespace_target_matches(
     }
 }
 
+pub(crate) fn namespace_change(
+    operation: &offline::NamespaceOperation,
+) -> Result<NamespaceChange<'_>, AccountError> {
+    if operation.kind == "mkdir" {
+        Ok(NamespaceChange::CreateDirectory)
+    } else {
+        operation
+            .base_etag
+            .as_deref()
+            .map(NamespaceChange::Delete)
+            .ok_or_else(|| AccountError::new("delete lacks a base ETag"))
+    }
+}
+
 // At most eight transfer requests per turn; an admitted request keeps its 15s
 // timeout. Auth/listing and bounded local hashing are separate admission phases.
 const REQUESTS: usize = 8;
@@ -57,7 +74,7 @@ struct Observation {
 // Serialize/restore schema-14 child arrays in bounded windows rather than a Vec.
 mod directory_evidence {
     use crate::account_storage::StorageRoot;
-    use crate::{DirectorySnapshot, Entry, dav};
+    use crate::{DirectorySnapshot, Entry, storage_backend::valid_remote_id};
     use serde::{
         Deserializer, Serializer,
         de::{DeserializeSeed, SeqAccess, Visitor},
@@ -106,7 +123,7 @@ mod directory_evidence {
                     let mut snapshot =
                         DirectorySnapshot::empty_in(self.0).map_err(serde::de::Error::custom)?;
                     while let Some(entry) = sequence.next_element::<Entry>()? {
-                        if !dav::valid_remote_id(entry.id()) {
+                        if !valid_remote_id(entry.id()) {
                             return Err(serde::de::Error::custom(
                                 "invalid directory read identity",
                             ));
@@ -420,20 +437,15 @@ pub(crate) fn directory(
         error.retryable_read = true;
         error
     })?;
-    let entries = dav::directory_snapshot_once_in(
-        &session.root,
-        &session.base,
-        space,
-        path,
-        &session.account.access_token,
-        &session.client,
-    )
-    .map_err(|mut error| {
-        if error.is_staging_full() {
-            error.retryable_read = true;
-        }
-        error
-    })?;
+    let entries = session
+        .backend
+        .directory_snapshot(&session.root, space, path, MetadataMode::Once)
+        .map_err(|mut error| {
+            if error.is_staging_full() {
+                error.retryable_read = true;
+            }
+            error
+        })?;
     offline::save_directory_snapshot(observation, session.base.as_str(), space, path, &entries)
         .map_err(|mut error| {
             error.retryable_read = true;
@@ -615,7 +627,7 @@ pub(crate) fn namespace_receipt(
     principal: (&str, &str),
     operation: &offline::NamespaceOperation,
     rebase: Option<&offline::NamespaceOperation>,
-    status: reqwest::StatusCode,
+    status: u16,
 ) -> Result<(), AccountError> {
     offline::namespace_receipt::record(root, instance, principal, operation, rebase, status)
 }
@@ -1036,7 +1048,7 @@ impl Accounts {
         if !self.protect_dirty_bases(session, &operation.space, &operation.path, true)? {
             return Err(AccountError::yielded());
         }
-        let body = reqwest::blocking::Body::sized(data.stream()?, data.len());
+        let body = WriteBody::new(data.stream()?, data.len());
         self.verify_incoming_file_source(session, operation)?;
         admit(self)?;
         self.active_writes
@@ -1062,17 +1074,17 @@ impl Accounts {
             &operation.space,
             crate::SyncPhase::Uploading,
         )?;
-        let status = dav::put_file(
-            &session.base,
+        let outcome = session.backend.put_file(
             &operation.space,
             &operation.path,
-            &session.account.access_token,
-            &session.client,
             body,
-            operation.base_etag.as_deref(),
+            operation
+                .base_etag
+                .as_deref()
+                .map_or(WriteCondition::Create, WriteCondition::Replace),
         )?;
-        if !matches!(status.as_u16(), 200 | 201 | 204) {
-            if status.is_client_error() && !matches!(status.as_u16(), 401 | 408 | 429) {
+        if !matches!(outcome, MutationOutcome::Acknowledged(_)) {
+            if outcome.definitely_rejected() {
                 offline::set_write_state(
                     &session.root,
                     instance,
@@ -1328,17 +1340,13 @@ impl Accounts {
             "uncertain",
             Some("automatic namespace request started"),
         )?;
-        let status = dav::namespace_request(
-            &session.base,
+        let outcome = session.backend.change_namespace(
             space,
             &operation.path,
-            &session.account.access_token,
-            &session.client,
-            mkdir,
-            operation.base_etag.as_deref(),
+            namespace_change(operation)?,
         )?;
-        if !matches!(status.as_u16(), 200 | 201 | 204) {
-            if status.is_client_error() && !matches!(status.as_u16(), 401 | 408 | 429) {
+        let MutationOutcome::Acknowledged(status) = outcome else {
+            if outcome.definitely_rejected() {
                 offline::set_namespace_state(
                     &session.root,
                     instance,
@@ -1349,7 +1357,7 @@ impl Accounts {
                 )?;
             }
             return Err(AccountError::new("namespace request rejected or uncertain"));
-        }
+        };
         namespace_receipt(
             &session.root,
             session.base.as_str(),

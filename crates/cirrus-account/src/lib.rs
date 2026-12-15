@@ -18,6 +18,7 @@ mod recovery;
 mod secrets;
 mod sqlite_open;
 mod storage;
+mod storage_backend;
 mod sync;
 mod upload;
 
@@ -71,10 +72,15 @@ use url::Url;
 #[doc(hidden)]
 pub use browser::BrowserRequest;
 pub use browser::{Browser, PortalBrowser};
-pub use dav::Entry;
 mod directory;
+use dav::opencloud_storage;
 pub use directory::DirectorySnapshot;
 use secrets::{AccountData, Store, StoredAccount};
+pub use storage_backend::Entry;
+use storage_backend::{
+    MetadataMode, MutationOutcome, StorageBackend, WriteBody, WriteCondition, valid_logical_path,
+    valid_remote_id,
+};
 
 #[cfg(target_os = "macos")]
 impl From<secrets::CredentialError> for AccountError {
@@ -123,7 +129,7 @@ impl DirectoryIdentity {
                 .filter(|id| *id > 0)
                 .ok_or_else(|| AccountError::new("invalid local directory identity"))?;
             Ok(Self::Pending(id))
-        } else if dav::valid_remote_id(id) {
+        } else if valid_remote_id(id) {
             Ok(Self::Remote(id.to_owned()))
         } else {
             Err(AccountError::new("invalid remote directory identity"))
@@ -387,7 +393,31 @@ struct ReadSession {
     root: account_storage::StorageRoot,
     base: Url,
     account: AccountData,
+    // OIDC refresh and Graph Space discovery do not use the storage port.
     client: reqwest::blocking::Client,
+    backend: Arc<dyn StorageBackend>,
+}
+
+impl ReadSession {
+    fn opencloud(
+        root: account_storage::StorageRoot,
+        base: Url,
+        account: AccountData,
+        client: reqwest::blocking::Client,
+    ) -> Self {
+        let backend = opencloud_storage(&base, &account.access_token, &client);
+        Self {
+            root,
+            base,
+            account,
+            client,
+            backend,
+        }
+    }
+
+    fn rebind_storage(&mut self) {
+        self.backend = opencloud_storage(&self.base, &self.account.access_token, &self.client);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -472,17 +502,24 @@ enum DirectoryAccess<'a> {
     Mount(&'a MountBinding, &'a str, Option<(&'a str, &'a [String])>),
 }
 
+#[derive(Clone, Copy)]
+struct SpeculativeRead<'a> {
+    binding: &'a MountBinding,
+    parent_id: &'a str,
+    epoch: u64,
+}
+
+impl SpeculativeRead<'_> {
+    fn check(self) -> Result<(), AccountError> {
+        if self.binding.background_metadata_epoch() != Some(self.epoch) {
+            return Err(AccountError::background_metadata_paused());
+        }
+        Ok(())
+    }
+}
+
 fn check_stage_file_path(path: &[String]) -> Result<(), AccountError> {
-    if path.is_empty()
-        || path.len() > 128
-        || path.iter().any(|part| {
-            part.is_empty()
-                || part == "."
-                || part == ".."
-                || part.contains('/')
-                || part.chars().any(char::is_control)
-        })
-    {
+    if path.is_empty() || !valid_logical_path(path) {
         return Err(AccountError::new("invalid Space path"));
     }
     Ok(())
@@ -1181,14 +1218,7 @@ impl Accounts {
         if space.is_empty()
             || space.contains('/')
             || space.chars().any(char::is_control)
-            || path.len() > 128
-            || path.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
+            || !valid_logical_path(path)
         {
             return Err(AccountError::new("invalid Space path"));
         }
@@ -1437,12 +1467,8 @@ impl Accounts {
         guard.persist_pending(&store, base.as_str())?;
         let account = store.load(base.as_str())?;
         let client = http::client(account.ca_pem.as_deref().map(str::as_bytes))?;
-        let mut session = ReadSession {
-            root: guard.storage_root()?.clone(),
-            base,
-            account,
-            client,
-        };
+        let mut session =
+            ReadSession::opencloud(guard.storage_root()?.clone(), base, account, client);
         let binding = self.mount_start(&mut session, id, |session| {
             self.refresh_if_needed(&mut session.account, &store, &session.client)
         });
@@ -1451,6 +1477,7 @@ impl Accounts {
         }
         let binding = binding?;
         self.check_cancelled()?;
+        session.rebind_storage();
         self.publish_read_session(&guard, Arc::new(session))?;
         Ok(binding)
     }
@@ -1568,17 +1595,7 @@ impl Accounts {
         path: &[String],
     ) -> Result<Vec<Entry>, AccountError> {
         let (base, _) = http::instance_and_ca(instance, None)?;
-        if space.is_empty()
-            || space.chars().any(char::is_control)
-            || path.len() > 128
-            || path.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-        {
+        if space.is_empty() || space.chars().any(char::is_control) || !valid_logical_path(path) {
             return Err(AccountError::new("invalid offline Space path"));
         }
         offline::offline_directory(&self.storage_root()?, base.as_str(), space, path, None)?
@@ -1740,6 +1757,9 @@ impl Accounts {
         if binding.offline {
             return Ok(None);
         }
+        let Some(denial_epoch) = binding.background_metadata_epoch() else {
+            return Ok(None);
+        };
         let available = || alive.load(Ordering::Acquire) && !self.background_yield_requested();
         if !available() {
             return Ok(None);
@@ -1788,23 +1808,20 @@ impl Accounts {
             return Ok(None);
         }
         let observation = offline::begin_snapshot_in(&session.root)?;
-        if binding.directory_denied(&remote, parent_id) {
+        if !available() || binding.background_metadata_epoch() != Some(denial_epoch) {
             return Ok(None);
         }
-        let observed = dav::directory_snapshot_timed_in(
+        let observed = session.backend.directory_snapshot(
             &session.root,
-            &session.base,
             space,
             &remote,
-            &session.account.access_token,
-            &session.client,
-            Duration::from_secs(2),
+            MetadataMode::Timed(Duration::from_secs(2)),
         );
         if observed
             .as_ref()
             .is_err_and(AccountError::is_directory_forbidden)
         {
-            binding.record_directory_denial(&remote, parent_id);
+            binding.record_directory_denial(&remote, Some(parent_id));
         }
         if !available() {
             return Ok(None);
@@ -2090,19 +2107,18 @@ impl Accounts {
             offline::directory_snapshot_at(&session.root, session.base.as_str(), space, path)?
                 .ok_or_else(|| AccountError::new("directory rename requires attention"))?
         } else {
-            let observed = self.read_with_refresh_inner(&session, session_access, |current| {
-                dav::directory_snapshot_in(
-                    &current.root,
-                    &current.base,
-                    space,
-                    &remote_path,
-                    &current.account.access_token,
-                    &current.client,
-                )
-            });
+            let observed =
+                self.read_with_refresh_inner(&session, session_access, None, |current| {
+                    current.backend.directory_snapshot(
+                        &current.root,
+                        space,
+                        &remote_path,
+                        MetadataMode::Retry,
+                    )
+                });
             if let Err(error) = &observed {
-                if let Some(id) = tracked_id.filter(|_| error.is_directory_forbidden()) {
-                    binding.record_directory_denial(&remote_path, id);
+                if let Some(id) = parent_id.filter(|_| error.is_directory_forbidden()) {
+                    binding.record_directory_denial(&remote_path, Some(id));
                 } else if !error.network {
                     self.invalidate_mount_metadata();
                 }
@@ -2253,7 +2269,7 @@ impl Accounts {
         path: &[String],
         id: &str,
         allow_offline: bool,
-        speculative_parent: Option<&str>,
+        speculative: Option<SpeculativeRead<'_>>,
     ) -> Result<FileVersion, AccountError> {
         let (name, _) = path
             .split_last()
@@ -2306,8 +2322,8 @@ impl Accounts {
             .split_last()
             .ok_or_else(|| AccountError::new("invalid file path"))?;
         let observed =
-            self.read_with_refresh_for_parent(&session, access, speculative_parent, |current| {
-                Self::observe_file_parent(current, binding, remote_parent, speculative_parent)
+            self.read_with_refresh_for_parent(&session, access, speculative, |current| {
+                Self::observe_file_parent(current, binding, remote_parent, speculative)
             });
         let entries = match observed {
             Ok(entries) => entries,
@@ -2423,14 +2439,9 @@ impl Accounts {
             None
         };
         let entries = self.read_with_refresh(&session, access, |current| {
-            dav::directory_snapshot_in(
-                &current.root,
-                &current.base,
-                space,
-                path,
-                &current.account.access_token,
-                &current.client,
-            )
+            current
+                .backend
+                .directory_snapshot(&current.root, space, path, MetadataMode::Retry)
         })?;
         if let Some(snapshot) = snapshot {
             offline::save_pin_snapshot(
@@ -2456,15 +2467,7 @@ impl Accounts {
         root: &[String],
     ) -> Result<(), AccountError> {
         let binding = self.bind_space(instance, space)?;
-        if root.len() > 128
-            || root.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-        {
+        if !valid_logical_path(root) {
             return Err(AccountError::new("invalid Space path"));
         }
         let access = SessionAccess::BoundOnline(&binding);
@@ -2723,7 +2726,6 @@ impl Accounts {
             .map(|v| v.as_secs());
         if !account.refresh_in_progress
             && now.is_some_and(|now| account.expires_at > now.saturating_add(30))
-            && let Ok(client) = http::client(account.ca_pem.as_deref().map(str::as_bytes))
         {
             for depth in 0..path.len() {
                 self.check_cancelled()?;
@@ -2737,14 +2739,11 @@ impl Accounts {
                     return Err(AccountError::new("directory rename requires attention"));
                 }
                 let observation = offline::begin_snapshot_in(root)?;
-                if let Ok(entries) = dav::directory_snapshot_in(
-                    root,
-                    base,
-                    space,
-                    &remote,
-                    &account.access_token,
-                    &client,
-                ) {
+                if let Ok(entries) =
+                    session
+                        .backend
+                        .directory_snapshot(root, space, &remote, MetadataMode::Retry)
+                {
                     let _state_phase = ownership::admit_local_state_turn_in(root)?;
                     offline::save_directory_snapshot(
                         observation,
@@ -2800,16 +2799,7 @@ impl Accounts {
         base: Option<&FileVersion>,
         parents: &[DirectoryIdentity],
     ) -> Result<(FileVersion, OperationHandle), AccountError> {
-        if path.is_empty()
-            || path.len() > 128
-            || path.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-        {
+        if path.is_empty() || !valid_logical_path(path) {
             return Err(AccountError::new("invalid Space path"));
         }
         let _priority = self.request_foreground();
@@ -2895,16 +2885,7 @@ impl Accounts {
         pending_target: Option<&'a FileVersion>,
         parents: RenameParents<'a>,
     ) -> Result<PreparedFileRename<'a>, AccountError> {
-        if destination.is_empty()
-            || destination.len() > 128
-            || destination.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-        {
+        if destination.is_empty() || !valid_logical_path(destination) {
             return Err(AccountError::new("invalid Space path"));
         }
         if expected_space.offline {
@@ -3016,13 +2997,11 @@ impl Accounts {
             if uncertain {
                 return Err(AccountError::new("directory rename requires attention"));
             }
-            match dav::directory_snapshot_in(
+            match session.backend.directory_snapshot(
                 &session.root,
-                &session.base,
                 space,
                 &remote_path,
-                &session.account.access_token,
-                &session.client,
+                MetadataMode::Retry,
             ) {
                 Ok(entries) => {
                     if !offline::save_directory_snapshot(
@@ -3148,16 +3127,7 @@ impl Accounts {
         open_versions: &[FileVersion],
         parents: RenameParents<'_>,
     ) -> Result<Vec<FileVersion>, AccountError> {
-        if destination.is_empty()
-            || destination.len() > 128
-            || destination.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-        {
+        if destination.is_empty() || !valid_logical_path(destination) {
             return Err(AccountError::new("invalid Space path"));
         }
         if expected_space.offline {
@@ -3277,16 +3247,9 @@ impl Accounts {
         let (source_path, source_id, source_etag) = source;
         if source_path.is_empty()
             || destination.is_empty()
-            || destination.len() > 128
             || destination.starts_with(source_path)
             || source_path.starts_with(destination)
-            || destination.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
+            || !valid_logical_path(destination)
         {
             return Err(AccountError::new("invalid Space path"));
         }
@@ -3401,13 +3364,11 @@ impl Accounts {
             if uncertain {
                 return Err(AccountError::new("directory rename requires attention"));
             }
-            match dav::directory_snapshot_in(
+            match session.backend.directory_snapshot(
                 &session.root,
-                &session.base,
                 space,
                 &remote,
-                &session.account.access_token,
-                &session.client,
+                MetadataMode::Retry,
             ) {
                 Ok(entries) => {
                     if !offline::save_directory_snapshot(
@@ -3546,15 +3507,8 @@ impl Accounts {
     ) -> Result<PreparedEmptyDirectory<'a>, AccountError> {
         if source.is_empty()
             || destination.is_empty()
-            || destination.len() > 128
             || destination.starts_with(source)
-            || destination.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
+            || !valid_logical_path(destination)
         {
             return Err(AccountError::new("invalid Space path"));
         }
@@ -3583,13 +3537,11 @@ impl Accounts {
             if offline::local_directory(&session.root, session.base.as_str(), space, path)? {
                 return DirectorySnapshot::empty_in(&session.root);
             }
-            match dav::directory_snapshot_in(
+            match session.backend.directory_snapshot(
                 &session.root,
-                &session.base,
                 space,
                 path,
-                &session.account.access_token,
-                &session.client,
+                MetadataMode::Retry,
             ) {
                 Ok(entries) => {
                     if !offline::save_directory_snapshot(
@@ -3694,16 +3646,7 @@ impl Accounts {
         base: Option<(&str, &str)>,
         parents: &[DirectoryIdentity],
     ) -> Result<OperationHandle, AccountError> {
-        if path.is_empty()
-            || path.len() > 128
-            || path.iter().any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-        {
+        if path.is_empty() || !valid_logical_path(path) {
             return Err(AccountError::new("invalid Space path"));
         }
         if !matches!(
@@ -4234,6 +4177,7 @@ impl Accounts {
                 "requested Space is not in the signed-in user's listing; local copies retained",
             ));
         }
+        session.rebind_storage();
         guard
             .guard
             .as_mut()
@@ -4639,7 +4583,7 @@ impl Accounts {
                     )?;
                     continue;
                 }
-                let body = reqwest::blocking::Body::sized(data.stream()?, data.len());
+                let body = WriteBody::new(data.stream()?, data.len());
                 let digest = if bounded {
                     let Some(digest) = data.digest_step("before-put")? else {
                         return Ok(WriteTurnOutcome::Yielded);
@@ -4660,16 +4604,16 @@ impl Accounts {
                     "uncertain",
                     Some("upload started; outcome not yet confirmed"),
                 )?;
-                let status = match dav::put_file(
-                    &session.base,
+                let outcome = match session.backend.put_file(
                     &operation.space,
                     &operation.path,
-                    &session.account.access_token,
-                    &session.client,
                     body,
-                    operation.base_etag.as_deref(),
+                    operation
+                        .base_etag
+                        .as_deref()
+                        .map_or(WriteCondition::Create, WriteCondition::Replace),
                 ) {
-                    Ok(status) => status,
+                    Ok(outcome) => outcome,
                     Err(error) if error.upload_uncertain => {
                         blocked.insert(operation.space.clone());
                         uncertain_upload = true;
@@ -4677,9 +4621,7 @@ impl Accounts {
                     }
                     Err(error) => return Err(error),
                 };
-                if status == reqwest::StatusCode::PRECONDITION_FAILED
-                    || status == reqwest::StatusCode::CONFLICT
-                {
+                if matches!(outcome, MutationOutcome::PreconditionRejected) {
                     offline::set_write_state(
                         &session.root,
                         session.base.as_str(),
@@ -4712,12 +4654,8 @@ impl Accounts {
                     )?;
                     continue;
                 }
-                if !matches!(status.as_u16(), 200 | 201 | 204) {
-                    if status.is_client_error()
-                        && status != reqwest::StatusCode::UNAUTHORIZED
-                        && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-                    {
+                if !matches!(outcome, MutationOutcome::Acknowledged(_)) {
+                    if outcome.definitely_rejected() {
                         offline::set_write_state(
                             &session.root,
                             session.base.as_str(),
@@ -5132,24 +5070,17 @@ impl Accounts {
             "uncertain",
             Some("directory MOVE started; outcome not yet confirmed"),
         )?;
-        let status = dav::move_directory(
-            &session.base,
+        let outcome = session.backend.move_directory(
             &operation.space,
             (&operation.source, &operation.destination),
-            &session.account.access_token,
-            &session.client,
             operation
                 .entry
                 .etag()
                 .ok_or_else(|| AccountError::new("directory lacks a strong ETag"))?,
             operation.target.is_some(),
         )?;
-        if !matches!(status.as_u16(), 200 | 201 | 204) {
-            if status.is_client_error()
-                && status != reqwest::StatusCode::UNAUTHORIZED
-                && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-            {
+        if !matches!(outcome, MutationOutcome::Acknowledged(_)) {
+            if outcome.definitely_rejected() {
                 offline::set_tree_state(
                     &session.root,
                     session.base.as_str(),
@@ -5223,13 +5154,11 @@ impl Accounts {
         if executor::active() {
             executor::admit(self)?;
         }
-        dav::directory_snapshot_once_in(
+        session.backend.directory_snapshot(
             &session.root,
-            &session.base,
             &operation.space,
             path,
-            &session.account.access_token,
-            &session.client,
+            MetadataMode::Once,
         )
     }
 
@@ -5509,21 +5438,13 @@ impl Accounts {
             "uncertain",
             Some("namespace request started; outcome not yet confirmed"),
         )?;
-        let status = dav::namespace_request(
-            &session.base,
+        let outcome = session.backend.change_namespace(
             &operation.space,
             &operation.path,
-            &session.account.access_token,
-            &session.client,
-            mkdir,
-            operation.base_etag.as_deref(),
+            executor::namespace_change(operation)?,
         )?;
-        if !matches!(status.as_u16(), 200 | 201 | 204) {
-            if status.is_client_error()
-                && status != reqwest::StatusCode::UNAUTHORIZED
-                && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-            {
+        let MutationOutcome::Acknowledged(status) = outcome else {
+            if outcome.definitely_rejected() {
                 offline::set_namespace_state(
                     &session.root,
                     session.base.as_str(),
@@ -5536,7 +5457,7 @@ impl Accounts {
             return Err(AccountError::new(
                 "namespace request failed or is uncertain",
             ));
-        }
+        };
         // Successful response evidence must survive any later local/read
         // failure. The already durable uncertain claim prevents replay even
         // if this uncapped receipt transaction itself fails.
@@ -5620,13 +5541,11 @@ impl Accounts {
             if executor::active() {
                 executor::admit(self)?;
             }
-            dav::directory_snapshot_once_in(
+            session.backend.directory_snapshot(
                 &session.root,
-                &session.base,
                 &operation.space,
                 path,
-                &session.account.access_token,
-                &session.client,
+                MetadataMode::Once,
             )
         };
         let parent_now = fresh(parent)?;
@@ -5684,13 +5603,11 @@ impl Accounts {
         for attempt in 0..3 {
             self.check_cancelled()?;
             let observation = offline::begin_snapshot_in(&session.root)?;
-            match dav::directory_snapshot_in(
+            match session.backend.directory_snapshot(
                 &session.root,
-                &session.base,
                 space,
                 path,
-                &session.account.access_token,
-                &session.client,
+                MetadataMode::Retry,
             ) {
                 Err(error) if error.network && attempt < 2 => {
                     std::thread::sleep(Duration::from_millis(100 << attempt))
@@ -5731,7 +5648,7 @@ impl Accounts {
         }
         for (index, parent) in parents.iter().enumerate() {
             let expected = match parent {
-                DirectoryIdentity::Remote(id) if dav::valid_remote_id(id) => id.clone(),
+                DirectoryIdentity::Remote(id) if valid_remote_id(id) => id.clone(),
                 DirectoryIdentity::Pending(id) => {
                     let confirmed =
                         offline::confirmed_directory(&session.root, session.base.as_str(), *id)?
@@ -5740,7 +5657,7 @@ impl Accounts {
                             })?;
                     if confirmed.space != space
                         || confirmed.path != path[..=index]
-                        || !dav::valid_remote_id(&confirmed.id)
+                        || !valid_remote_id(&confirmed.id)
                     {
                         return Ok(false);
                     }
@@ -5825,7 +5742,7 @@ impl Accounts {
         let mut path = parent.to_vec();
         path.push(candidate);
         let source_digest = data.digest()?;
-        let body = reqwest::blocking::Body::sized(data.stream()?, data.len());
+        let body = WriteBody::new(data.stream()?, data.len());
         offline::set_write_state(
             &session.root,
             session.base.as_str(),
@@ -5837,21 +5754,12 @@ impl Accounts {
                 path.join("/")
             )),
         )?;
-        let status = dav::put_file(
-            &session.base,
-            &operation.space,
-            &path,
-            &session.account.access_token,
-            &session.client,
-            body,
-            None,
-        )?;
-        if !matches!(status.as_u16(), 200 | 201 | 204) {
-            if status.is_client_error()
-                && status != reqwest::StatusCode::UNAUTHORIZED
-                && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-            {
+        let outcome =
+            session
+                .backend
+                .put_file(&operation.space, &path, body, WriteCondition::Create)?;
+        if !matches!(outcome, MutationOutcome::Acknowledged(_)) {
+            if outcome.definitely_rejected() {
                 offline::set_write_state(
                     &session.root,
                     session.base.as_str(),
@@ -5928,14 +5836,9 @@ impl Accounts {
         while offset < data.len() {
             self.check_cancelled()?;
             let length = (data.len() - offset).min(131_072) as u32;
-            let bytes = dav::read_range(
-                &session.base,
-                &version,
-                offset,
-                offset + u64::from(length) - 1,
-                &session.account.access_token,
-                &session.client,
-            )?;
+            let bytes = session
+                .backend
+                .read_range(&version, offset..=offset + u64::from(length) - 1)?;
             if bytes != data.range(offset, length)? {
                 return Err(AccountError::new(
                     "uploaded content could not be verified; local copy retained",
@@ -6056,7 +5959,7 @@ impl Accounts {
         &self,
         binding: &MountBinding,
         version: &FileVersion,
-        speculative_parent: Option<&str>,
+        speculative: Option<SpeculativeRead<'_>>,
     ) -> Result<(), AccountError> {
         self.storage.validate(&binding.root)?;
         if binding.offline {
@@ -6080,7 +5983,7 @@ impl Accounts {
             &version.path,
             &version.id,
             true,
-            speculative_parent,
+            speculative,
         )?;
         if current != *version {
             return Err(AccountError::new("file representation changed"));
@@ -6150,10 +6053,10 @@ impl Accounts {
         self.read_range_in(&binding.root, binding, version, offset, length, None)
     }
 
-    /// Reads a speculative range without retrying a denied directory verification.
+    /// Reads a speculative range while the mount admits background DAV.
     ///
     /// # Errors
-    /// Reports failed verification or a known refusal of the parent directory.
+    /// Reports failed verification or a paused mount.
     pub fn read_range_ahead(
         &self,
         binding: &MountBinding,
@@ -6162,13 +6065,20 @@ impl Accounts {
         length: u32,
         parent_id: &str,
     ) -> Result<Vec<u8>, AccountError> {
+        let epoch = binding
+            .background_metadata_epoch()
+            .ok_or_else(AccountError::background_metadata_paused)?;
         self.read_range_in(
             &binding.root,
             binding,
             version,
             offset,
             length,
-            Some(parent_id),
+            Some(SpeculativeRead {
+                binding,
+                parent_id,
+                epoch,
+            }),
         )
     }
 
@@ -6179,7 +6089,7 @@ impl Accounts {
         version: &FileVersion,
         offset: u64,
         length: u32,
-        speculative_parent: Option<&str>,
+        speculative: Option<SpeculativeRead<'_>>,
     ) -> Result<Vec<u8>, AccountError> {
         if length == 0
             || length > 131_072
@@ -6207,7 +6117,7 @@ impl Accounts {
             self.check_cancelled()?;
             let snapshot = Self::verified_online_staged_snapshot(binding, version)?;
             let bytes = snapshot.range_with(offset, length, |base, offset, length| {
-                self.read_range_in(root, binding, base, offset, length, None)
+                self.read_range_in(root, binding, base, offset, length, speculative)
             })?;
             self.check_cancelled()?;
             return Ok(bytes);
@@ -6254,10 +6164,10 @@ impl Accounts {
             None
         };
         if let Some(bytes) = cached {
-            self.verify_file_with_parent(binding, version, speculative_parent)?;
+            self.verify_file_with_parent(binding, version, speculative)?;
             return Ok(bytes);
         }
-        match self.read_range_online(binding, version, offset, length, true, speculative_parent) {
+        match self.read_range_online(binding, version, offset, length, true, speculative) {
             Ok((bytes, _validated_metadata)) => {
                 // Clean caching is an optimization: failures never invalidate a verified read.
                 // Keep its actual validation scratch owner/allowance alive
@@ -6444,31 +6354,24 @@ impl Accounts {
         session: &ReadSession,
         binding: &MountBinding,
         parent: &[String],
-        speculative_parent: Option<&str>,
+        speculative: Option<SpeculativeRead<'_>>,
     ) -> Result<DirectorySnapshot, AccountError> {
-        if speculative_parent.is_some_and(|id| binding.directory_denied(parent, id)) {
-            return Err(AccountError::directory_forbidden());
-        }
         // Both cached and uncached speculation use a single DAV observation.
-        let observe = if speculative_parent.is_some() {
-            dav::directory_snapshot_once_in
+        let mode = if let Some(turn) = speculative {
+            turn.check()?;
+            MetadataMode::Once
         } else {
-            dav::directory_snapshot_in
+            MetadataMode::Retry
         };
-        let entries = observe(
-            &session.root,
-            &session.base,
-            &binding.space,
-            parent,
-            &session.account.access_token,
-            &session.client,
-        );
-        if let Some(id) = speculative_parent
-            && entries
-                .as_ref()
-                .is_err_and(AccountError::is_directory_forbidden)
+        let entries =
+            session
+                .backend
+                .directory_snapshot(&session.root, &binding.space, parent, mode);
+        if entries
+            .as_ref()
+            .is_err_and(AccountError::is_directory_forbidden)
         {
-            binding.record_directory_denial(parent, id);
+            binding.record_directory_denial(parent, speculative.map(|turn| turn.parent_id));
         }
         entries
     }
@@ -6480,7 +6383,7 @@ impl Accounts {
         offset: u64,
         length: u32,
         allow_saved: bool,
-        speculative_parent: Option<&str>,
+        speculative: Option<SpeculativeRead<'_>>,
     ) -> Result<(Vec<u8>, DirectorySnapshot), AccountError> {
         if length == 0 || length > 131_072 || offset >= version.size {
             return Err(AccountError::new("invalid file range"));
@@ -6495,7 +6398,7 @@ impl Accounts {
         if bound_space(&session, binding)? != version.space {
             return Err(AccountError::new("file version does not match Space"));
         }
-        self.read_with_refresh_for_parent(&session, access, speculative_parent, |current| {
+        self.read_with_refresh_for_parent(&session, access, speculative, |current| {
             let (remote_path, move_fenced) = offline::tree_remote_path(
                 &current.root,
                 current.base.as_str(),
@@ -6509,8 +6412,7 @@ impl Accounts {
                 .split_last()
                 .ok_or_else(|| AccountError::new("invalid file path"))?;
             let verify = || {
-                let entries =
-                    Self::observe_file_parent(current, binding, parent, speculative_parent)?;
+                let entries = Self::observe_file_parent(current, binding, parent, speculative)?;
                 if entries.get(name)?.is_some_and(|entry| {
                     !entry.is_directory()
                         && entry.id() == version.id
@@ -6530,14 +6432,10 @@ impl Accounts {
             drop(verify()?);
             let mut remote_version = version.clone();
             remote_version.path = remote_path.clone();
-            let bytes = dav::read_range(
-                &current.base,
-                &remote_version,
-                offset,
-                end,
-                &current.account.access_token,
-                &current.client,
-            )?;
+            if let Some(turn) = speculative {
+                turn.check()?;
+            }
+            let bytes = current.backend.read_range(&remote_version, offset..=end)?;
             self.check_cancelled()?;
             let validated_metadata = verify()?;
             Ok((bytes, validated_metadata))
@@ -6557,12 +6455,15 @@ impl Accounts {
         &self,
         session: &ReadSession,
         access: SessionAccess<'_>,
-        speculative_parent: Option<&str>,
+        speculative: Option<SpeculativeRead<'_>>,
         read: impl FnMut(&ReadSession) -> Result<T, AccountError>,
     ) -> Result<T, AccountError> {
-        let result = self.read_with_refresh_inner(session, access, read);
+        let result = self.read_with_refresh_inner(session, access, speculative, read);
         if result.as_ref().is_err_and(|error| {
-            !error.network && !(speculative_parent.is_some() && error.is_directory_forbidden())
+            !error.network
+                && !(speculative.is_some()
+                    && (error.is_directory_forbidden()
+                        || error.message == AccountError::background_metadata_paused().message))
         }) {
             self.invalidate_mount_metadata();
         }
@@ -6573,17 +6474,22 @@ impl Accounts {
         &self,
         session: &ReadSession,
         access: SessionAccess<'_>,
+        speculative: Option<SpeculativeRead<'_>>,
         mut read: impl FnMut(&ReadSession) -> Result<T, AccountError>,
     ) -> Result<T, AccountError> {
         match read(session) {
-            Err(error) if error.unauthorized => self
-                .refresh_rejected_session(session, access)
-                .and_then(|renewed| read(&renewed))
-                .map_err(|mut error| {
-                    // Neither a failed refresh nor its retry converts a confirmed 401 to offline.
-                    error.network = false;
-                    error
-                }),
+            Err(error) if error.unauthorized => {
+                if let Some(turn) = speculative {
+                    turn.check()?;
+                }
+                self.refresh_rejected_session(session, access)
+                    .and_then(|renewed| read(&renewed))
+                    .map_err(|mut error| {
+                        // Neither a failed refresh nor its retry converts a confirmed 401 to offline.
+                        error.network = false;
+                        error
+                    })
+            }
             result => result,
         }
     }
@@ -6631,12 +6537,12 @@ impl Accounts {
         executor::preflight_checkpoint()?;
         self.refresh_if_needed(&mut account, &store, &client)?;
         self.check_cancelled()?;
-        let session = Arc::new(ReadSession {
-            root: guard.storage_root()?.clone(),
-            base: rejected.base.clone(),
+        let session = Arc::new(ReadSession::opencloud(
+            guard.storage_root()?.clone(),
+            rejected.base.clone(),
             account,
             client,
-        });
+        ));
         self.publish_read_session(&guard, Arc::clone(&session))?;
         Ok(session)
     }
@@ -7097,16 +7003,17 @@ impl Accounts {
         let offline = if !account.refresh_in_progress
             && account.expires_at <= now.saturating_add(30)
         {
-            let probe = |space| {
-                dav::directory_snapshot_in(root, &base, space, &[], &account.access_token, &client)
-            };
             match access {
-                SessionAccess::BoundSaved(binding) => match probe(&binding.space) {
-                    Ok(_) => false,
-                    Err(error) if error.network => true,
-                    Err(error) if error.unauthorized => false,
-                    Err(error) => return Err(error),
-                },
+                SessionAccess::BoundSaved(binding) => {
+                    let backend = opencloud_storage(&base, &account.access_token, &client);
+                    match backend.directory_snapshot(root, &binding.space, &[], MetadataMode::Retry)
+                    {
+                        Ok(_) => false,
+                        Err(error) if error.network => true,
+                        Err(error) if error.unauthorized => false,
+                        Err(error) => return Err(error),
+                    }
+                }
                 SessionAccess::Online | SessionAccess::BoundOnline(_) => {
                     // Automatic refresh already performs this check under its own turn.
                     if !executor::is_automatic() {
@@ -7122,12 +7029,12 @@ impl Accounts {
             self.refresh_if_needed(&mut account, &store, &client)?;
         }
         self.check_cancelled()?;
-        let session = Arc::new(ReadSession {
-            root: guard.storage_root()?.clone(),
+        let session = Arc::new(ReadSession::opencloud(
+            guard.storage_root()?.clone(),
             base,
             account,
             client,
-        });
+        ));
         self.publish_read_session(&guard, Arc::clone(&session))?;
         Ok(session)
     }
@@ -7526,7 +7433,7 @@ pub struct AccountError {
     upload_uncertain: bool,
     unauthorized: bool,
     directory_forbidden: bool,
-    dav_properties: Option<(u16, Vec<&'static str>)>,
+    dav_properties: Option<dav::PropertyFailure>,
     yielded: bool,
     retryable_read: bool,
     retry_after: Option<Duration>,
@@ -7590,6 +7497,10 @@ impl AccountError {
         error
     }
 
+    fn background_metadata_paused() -> Self {
+        Self::new("mounted background metadata is paused")
+    }
+
     fn new(message: &'static str) -> Self {
         Self {
             message,
@@ -7603,16 +7514,6 @@ impl AccountError {
             retry_after: None,
             storage_busy: false,
         }
-    }
-
-    fn dav_properties(status: u16, properties: Vec<&'static str>) -> Self {
-        let mut error = Self::new(if status == 425 {
-            "directory metadata is temporarily unavailable"
-        } else {
-            "directory property request failed"
-        });
-        error.dav_properties = Some((status, properties));
-        error
     }
 
     fn unauthorized() -> Self {
@@ -7685,20 +7586,14 @@ impl AccountError {
             || self
                 .dav_properties
                 .as_ref()
-                .is_some_and(|(status, _)| matches!(status, 408 | 425 | 429 | 503))
+                .is_some_and(dav::PropertyFailure::can_retry)
     }
 }
 impl fmt::Display for AccountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.message)?;
-        if let Some((status, properties)) = &self.dav_properties {
-            write!(f, " (DAV status {status}; properties: ")?;
-            if properties.is_empty() {
-                f.write_str("none recognized")?;
-            } else {
-                f.write_str(&properties.join(", "))?;
-            }
-            f.write_str(")")?;
+        if let Some(failure) = &self.dav_properties {
+            write!(f, " ({failure})")?;
         }
         Ok(())
     }

@@ -109,7 +109,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 380),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "Cirrus — Development"
+        window.title = "Cirrus Drive"
         window.minSize = NSSize(width: 680, height: 380)
         window.delegate = self
         let root = NSStackView()
@@ -132,8 +132,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
         root.addArrangedSubview(heading)
         let note = NSTextField(wrappingLabelWithString:
             "Mounting a Space enables sync and requests Finder registration. Browse files in Finder once the Space is available there. " +
-            "Finder changes are uploaded automatically; conflicts and uncertain outcomes retain local data. " +
-            "Unsigned builds cannot open protected account storage without the required entitlements.")
+            "Finder changes are uploaded automatically; conflicts and uncertain outcomes retain local data.")
         note.textColor = .secondaryLabelColor
         root.addArrangedSubview(note)
         instance.stringValue = configuration.instance
@@ -155,7 +154,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
         let spaceRow = NSStackView(views: [spaces, mountButton, moreSpacesButton])
         spaceRow.spacing = 8
         root.addArrangedSubview(spaceRow)
-        status.stringValue = "Ready. Load a saved account’s Spaces, or connect in your browser."
+        status.stringValue = instanceHint()
         status.setAccessibilityRole(.staticText)
         root.addArrangedSubview(status)
         syncStatus.textColor = .secondaryLabelColor
@@ -168,7 +167,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
         let appItem = NSMenuItem()
         menu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit Cirrus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit Cirrus Drive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         NSApp.mainMenu = menu
         updateControls()
@@ -181,13 +180,19 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
     }
     private func updateControls() {
         let idle = phase.isIdle
+        let validInstance = ApplicationConfiguration.isInstanceURL(account.instance)
         instance.isEnabled = idle
-        connectButton.isEnabled = idle
-        discoverButton.isEnabled = idle
+        connectButton.isEnabled = idle && validInstance
+        discoverButton.isEnabled = idle && validInstance
         cancelButton.isEnabled = phase.canCancel
         spaces.isEnabled = idle && !(spacePage?.values.isEmpty ?? true)
         mountButton.isEnabled = idle && selection.map { isCurrent(.selection($0)) } == true
         moreSpacesButton.isEnabled = idle && (spacePage?.next ?? 0) > 0
+    }
+    private func instanceHint() -> String {
+        ApplicationConfiguration.isInstanceURL(account.instance)
+            ? "Load a saved account’s Spaces, or connect in your browser."
+            : "Enter the HTTPS address of your OpenCloud server."
     }
     private func isCurrent(_ origin: Origin) -> Bool {
         switch origin {
@@ -250,7 +255,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
         guard notification.object as? NSTextField === instance, !phase.isTerminating else { return }
         account = AccountOrigin(instance.stringValue)
         invalidateSpaces()
-        status.stringValue = "Load Spaces or connect to verify this server."
+        status.stringValue = instanceHint()
         updateControls()
     }
     private func receivedSpaces(_ reply: ApplicationReply, from origin: AccountOrigin) {
@@ -264,7 +269,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
             "\(values.count) authenticated Spaces on this page. Choose one to mount."
     }
     @objc private func connect() {
-        guard phase.isIdle else { return }
+        guard phase.isIdle, ApplicationConfiguration.isInstanceURL(account.instance) else { return }
         invalidateSpaces()
         let origin = account
         perform(.connect(origin.instance), from: .account(origin), message: "Connecting. Complete sign-in in your browser…") { [weak self] _ in
@@ -281,7 +286,7 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
             "Cancellation unavailable. Waiting for the sign-in result…"
     }
     @objc private func discover() {
-        guard phase.isIdle else { return }
+        guard phase.isIdle, ApplicationConfiguration.isInstanceURL(account.instance) else { return }
         invalidateSpaces()
         let origin = account
         perform(.spaces(origin.instance), from: .account(origin), message: "Loading authenticated Spaces…") { [weak self] in
@@ -352,34 +357,50 @@ final class ApplicationController: NSObject, NSApplicationDelegate, NSWindowDele
     }
 }
 
-// Headless commands never initialize NSApplication, launch a browser or access
-// credentials. Admission only calls the existing entitlement-first constructor.
+@MainActor
+private func launch(_ configuration: ApplicationConfiguration) {
+    let application = NSApplication.shared
+    let controller = ApplicationController(configuration)
+    application.setActivationPolicy(.regular)
+    application.delegate = controller
+    application.run()
+    withExtendedLifetime(controller) {}
+}
+
+private func report(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+
+// Validation does not start the GUI or access credentials. Admission only
+// calls the existing entitlement-first constructor.
 let arguments = Array(CommandLine.arguments.dropFirst())
 do {
-    guard arguments.count == 2,
-          ["--config", "--validate-config", "--check-admission"].contains(arguments[0])
-    else { throw ConfigurationError.usage }
-    let configuration = try ApplicationConfiguration.read(arguments[1])
-    switch arguments[0] {
-    case "--validate-config":
-        print("Configuration valid; entitlements, credentials and connectivity NOT checked.")
-    case "--check-admission":
-        do {
-            _ = try RetainedCore(appGroup: configuration.appGroup, keychainAccessGroup: configuration.keychainGroup)
-            print("Protected storage admitted; authentication NOT checked.")
-        } catch {
-            fputs("Protected storage unavailable; required App Group/separate Keychain entitlements or strict container admission failed. No fallback.\n", stderr)
-            exit(3)
+    if arguments.isEmpty {
+        launch(try ApplicationConfiguration.bundled())
+    } else if arguments == ["--validate-bundle"] {
+        _ = try ApplicationConfiguration.bundled()
+        print("Bundle configuration valid; entitlements, credentials and connectivity NOT checked.")
+    } else {
+        guard arguments.count == 2,
+              ["--config", "--validate-config", "--check-admission"].contains(arguments[0])
+        else { throw ConfigurationError.usage }
+        let configuration = try ApplicationConfiguration.read(arguments[1])
+        switch arguments[0] {
+        case "--validate-config":
+            print("Configuration valid; entitlements, credentials and connectivity NOT checked.")
+        case "--check-admission":
+            do {
+                _ = try RetainedCore(appGroup: configuration.appGroup, keychainAccessGroup: configuration.keychainGroup)
+                print("Protected storage admitted; authentication NOT checked.")
+            } catch {
+                report("Protected storage unavailable; required App Group/separate Keychain entitlements or strict container admission failed. No fallback.")
+                exit(3)
+            }
+        default:
+            launch(configuration)
         }
-    default:
-        let application = NSApplication.shared
-        let controller = ApplicationController(configuration)
-        application.setActivationPolicy(.regular)
-        application.delegate = controller
-        application.run()
-        withExtendedLifetime(controller) {}
     }
 } catch {
-    fputs("Usage: CirrusApplication (--config | --validate-config | --check-admission) explicit-config.json\nConfiguration requires only nonempty appGroup, keychainGroup and an HTTPS instance URL without credentials, query or fragment. No default identifiers or storage paths.\n", stderr)
+    report("Invalid Cirrus Drive configuration or arguments. Launch the configured app without arguments, use --validate-bundle, or use (--config | --validate-config | --check-admission) explicit-config.json.")
     exit(2)
 }

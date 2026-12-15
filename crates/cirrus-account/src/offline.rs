@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account_storage::StorageRoot;
 use crate::sqlite_open::{Database, OpenMode};
+use crate::storage_backend::{MAX_PATH_DEPTH, strong_etag, valid_path_segment, valid_remote_id};
 use crate::{
     AccountError, DirectoryIdentity, Entry, FileVersion, JournalEntry, JournalPage, JournalState,
     JournalSummary, PinTree, ownership,
@@ -462,12 +463,11 @@ fn import_target(
         None => None,
         Some(entry)
             if !entry.is_directory()
-                && (entry.id().starts_with("cirrus-staged:")
-                    || crate::dav::valid_remote_id(entry.id())) =>
+                && (entry.id().starts_with("cirrus-staged:") || valid_remote_id(entry.id())) =>
         {
             let etag = entry
                 .etag()
-                .filter(|etag| crate::dav::strong_etag(etag))
+                .filter(|etag| strong_etag(etag))
                 .ok_or_else(|| AccountError::new("import target lacks a strong ETag"))?;
             Some(FileVersion {
                 instance: instance.to_owned(),
@@ -787,7 +787,7 @@ fn tree_move_records_in(
         };
         let entry: Entry = serde_json::from_str(&entry)
             .map_err(|_| AccountError::new("invalid directory metadata"))?;
-        if !entry.is_directory() || !crate::dav::valid_remote_id(entry.id()) {
+        if !entry.is_directory() || !valid_remote_id(entry.id()) {
             return Err(AccountError::new("invalid directory metadata"));
         }
         let source: Vec<String> = serde_json::from_str(&source)
@@ -879,8 +879,8 @@ fn tree_content_base_in(
                     .map_err(|_|AccountError::new("content MOVE proof unavailable"))?;
                 if id != expected.0
                     || Some(etag.as_str()) != expected.1.as_deref()
-                    || !crate::dav::valid_remote_id(&id)
-                    || !crate::dav::strong_etag(&etag)
+                    || !valid_remote_id(&id)
+                    || !strong_etag(&etag)
                     || format!("{:x}", Sha256::digest(json.as_bytes())) != digest
                 {
                     return Err(AccountError::new("content MOVE proof changed"));
@@ -1214,7 +1214,7 @@ fn complete_incoming_pin(
                     if entry.is_directory()
                         || version.id != entry.id()
                         || Some(version.etag.as_str()) != entry.etag()
-                        || !crate::dav::strong_etag(&version.etag)
+                        || !strong_etag(&version.etag)
                         || Some(version.size) != entry.size()
                         || version.checksums != entry.checksums()
                     {
@@ -1227,7 +1227,7 @@ fn complete_incoming_pin(
     }
     for (path, id) in &directories {
         path_key(path)?;
-        if !path.starts_with(source) || !crate::dav::valid_remote_id(id) {
+        if !path.starts_with(source) || !valid_remote_id(id) {
             return Err(refused());
         }
         let entries = directory_snapshot_in_root(storage_root, conn, instance, space, path)?
@@ -1262,7 +1262,7 @@ fn complete_incoming_pin(
                         || version.space != space
                         || version.id != entry.id()
                         || Some(version.etag.as_str()) != entry.etag()
-                        || !crate::dav::strong_etag(&version.etag)
+                        || !strong_etag(&version.etag)
                         || Some(version.size) != entry.size()
                         || version.checksums != entry.checksums()
                     {
@@ -1716,8 +1716,8 @@ fn validate_chain_file_rename(
         .ok_or_else(refused)?;
     if message != format!("destination-operation:{destination_id}")
         || destination_id == change.id
-        || !crate::dav::valid_remote_id(&id)
-        || !crate::dav::strong_etag(&etag)
+        || !valid_remote_id(&id)
+        || !strong_etag(&etag)
         || change.token.len() != 32
         || !change.token.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
@@ -1859,8 +1859,8 @@ fn validate_chain_incoming_file(
     let source: Vec<String> = serde_json::from_str(&source).map_err(|_| refused())?;
     if change.state != "pending"
         || source.is_empty()
-        || !crate::dav::valid_remote_id(&id)
-        || !crate::dav::strong_etag(&etag)
+        || !valid_remote_id(&id)
+        || !strong_etag(&etag)
         || token.len() != 32
         || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
@@ -2984,8 +2984,8 @@ fn validate_offline_rmdir(
             return Err(AccountError::new("local directory observation unavailable"));
         }
     } else {
-        if !crate::dav::valid_remote_id(base.0)
-            || !crate::dav::strong_etag(base.1)
+        if !valid_remote_id(base.0)
+            || !strong_etag(base.1)
             || children.remote_parent()? != (base.0.to_owned(), base.1.to_owned())
         {
             return Err(AccountError::new(
@@ -3246,7 +3246,7 @@ fn offline_directory_proof(
                 entry.id().to_owned(),
                 entry
                     .etag()
-                    .filter(|etag| crate::dav::strong_etag(etag))
+                    .filter(|etag| strong_etag(etag))
                     .ok_or_else(|| AccountError::new("offline tree parent version unavailable"))?
                     .to_owned(),
             )
@@ -3346,7 +3346,7 @@ fn validate_offline_tree(
     }
     // Raw remote observations include children hidden by pending removals:
     // those objects still move remotely before the relocated removals drain.
-    if crate::dav::valid_remote_id(source.1) {
+    if valid_remote_id(source.1) {
         if let Some(previous) = chain {
             walk_tree_proofs(
                 conn,
@@ -3560,7 +3560,7 @@ fn visit_tree_proofs(
                         entry.id().to_owned(),
                         entry
                             .etag()
-                            .filter(|etag| crate::dav::strong_etag(etag))
+                            .filter(|etag| strong_etag(etag))
                             .ok_or_else(|| {
                                 AccountError::new("offline tree child version unavailable")
                             })?
@@ -3661,15 +3661,10 @@ pub(crate) fn tree_proof_page(
             row.map_err(|_| AccountError::new("invalid offline tree proof"))?;
         let path: Vec<String> = serde_json::from_str(&key)
             .map_err(|_| AccountError::new("invalid offline tree proof path"))?;
-        if path.len() + operation.source.len() > 128
-            || path.iter().any(|part| {
-                part.is_empty()
-                    || matches!(part.as_str(), "." | "..")
-                    || part.contains('/')
-                    || part.chars().any(char::is_control)
-            })
-            || !crate::dav::valid_remote_id(&id)
-            || !crate::dav::strong_etag(&etag)
+        if path.len() + operation.source.len() > MAX_PATH_DEPTH
+            || path.iter().any(|part| !valid_path_segment(part))
+            || !valid_remote_id(&id)
+            || !strong_etag(&etag)
             || digest.len() != 64
             || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -4001,7 +3996,7 @@ pub(crate) fn rename_local_directory(
     }
     if let Some((target, etag)) = remote_target {
         let etag = etag
-            .filter(|etag| crate::dav::strong_etag(etag))
+            .filter(|etag| strong_etag(etag))
             .ok_or_else(|| AccountError::new("offline replacement version unavailable"))?;
         let count=tx.execute("INSERT INTO tree_targets SELECT ?1,self_id,self_etag,updated,entries,issuer,subject FROM snapshots WHERE instance=?2 AND space=?3 AND path=?4 AND self_id=?5 AND self_etag=?6 AND entries='[]' AND local_operation IS NULL",params![id,instance,space,destination_key,target,etag]).map_err(|error|sqlite_storage_error(error,"cannot retain local replacement target proof"))?;
         if count != 1 {
@@ -4362,7 +4357,7 @@ fn local_directory_target_in(
         return Err(AccountError::new("invalid directory target binding"));
     }
     let target=conn.query_row("SELECT t.self_id,t.self_etag,t.generation,t.issuer,t.subject FROM tree_targets t JOIN operation_journal j ON j.id=t.operation_id JOIN account_identities a ON a.instance=j.instance AND a.issuer=t.issuer AND a.subject=t.subject WHERE j.id=?1 AND j.instance=?2 AND j.space=?3 AND j.path=?4 AND j.op_type='mkdir' AND j.state='pending' AND j.base_file_id IS NULL AND j.base_etag IS NULL AND j.staged_file=?5 AND j.error_msg=?6 AND t.entries='[]'",params![operation.id,instance,operation.space,path_key(&operation.path)?,operation.token,REUSE_DIRECTORY_TARGET],|row|Ok(LocalDirectoryTarget{id:row.get(0)?,etag:row.get(1)?,generation:row.get(2)?,issuer:row.get(3)?,subject:row.get(4)?})).map_err(|_|AccountError::new("directory target binding proof unavailable"))?;
-    if !crate::dav::valid_remote_id(&target.id) || !crate::dav::strong_etag(&target.etag) {
+    if !valid_remote_id(&target.id) || !strong_etag(&target.etag) {
         return Err(AccountError::new("invalid directory target binding proof"));
     }
     Ok(target)
@@ -4495,7 +4490,7 @@ pub(crate) fn update_rmdir_base_in(
     operation: &NamespaceOperation,
     new: &str,
 ) -> Result<(), AccountError> {
-    if !crate::dav::strong_etag(new) {
+    if !strong_etag(new) {
         return Err(AccountError::new("invalid rebased directory version"));
     }
     let count = conn.execute("UPDATE operation_journal SET base_etag=?1,updated_at=strftime('%s','now') WHERE id=?2 AND instance=?3 AND space=?4 AND path=?5 AND op_type='rmdir' AND state='pending' AND base_file_id IS ?6 AND base_etag IS ?7 AND staged_file=?8 AND error_msg IS ?9 AND EXISTS(SELECT 1 FROM operation_parents WHERE operation_id=?2 AND parents=?10 AND destination_parents IS NULL)", params![new,operation.id,instance,operation.space,path_key(&operation.path)?,operation.base_id,operation.base_etag,operation.token,operation.pending_message,encode_parents(&operation.path,&operation.parents)?]).map_err(|_| AccountError::new("cannot update parent removal version"))?;
@@ -4514,7 +4509,7 @@ pub(crate) fn update_rmdir_base_in(
 }
 
 fn tx_removal_version(conn: &Connection, operation: i64, etag: &str) -> Result<(), AccountError> {
-    if !crate::dav::strong_etag(etag) {
+    if !strong_etag(etag) {
         return Err(AccountError::new("invalid removal version"));
     }
     conn.execute(
@@ -4857,14 +4852,8 @@ pub(crate) fn rename_pristine_local_write(
             return Err(unavailable());
         }
     }
-    if raw
-        .2
-        .as_deref()
-        .is_none_or(|id| !crate::dav::valid_remote_id(id))
-        || raw
-            .3
-            .as_deref()
-            .is_none_or(|etag| !crate::dav::strong_etag(etag))
+    if raw.2.as_deref().is_none_or(|id| !valid_remote_id(id))
+        || raw.3.as_deref().is_none_or(|etag| !strong_etag(etag))
         || raw.4.is_some()
         || local.0 != "[]"
         || local.2.is_some()
@@ -4880,7 +4869,7 @@ pub(crate) fn rename_pristine_local_write(
     let mut names = std::collections::HashSet::new();
     for entry in &entries {
         path_key(&[entry.name().to_owned()])?;
-        if !crate::dav::valid_remote_id(entry.id())
+        if !valid_remote_id(entry.id())
             || !names.insert(entry.name())
             || entry.name() == version.path[0]
         {
@@ -5989,7 +5978,7 @@ fn validate_offline_rename(
                     entry.id().to_owned(),
                     entry
                         .etag()
-                        .filter(|etag| crate::dav::strong_etag(etag))
+                        .filter(|etag| strong_etag(etag))
                         .ok_or_else(|| {
                             AccountError::new("offline rename parent version unavailable")
                         })?
@@ -6038,7 +6027,7 @@ fn validate_offline_rename(
             )?;
             if let Some(entry) = entries
                 .get(name)?
-                .filter(|entry| entry.is_directory() && crate::dav::valid_remote_id(entry.id()))
+                .filter(|entry| entry.is_directory() && valid_remote_id(entry.id()))
             {
                 raw = offline_child_snapshot_in(
                     storage_root,
@@ -6073,8 +6062,8 @@ fn validate_offline_rename(
         let matches = match (base, entry) {
             ((None, None), None) => true,
             ((Some(id), Some(etag)), Some(entry)) => {
-                crate::dav::valid_remote_id(&id)
-                    && crate::dav::strong_etag(&etag)
+                valid_remote_id(&id)
+                    && strong_etag(&etag)
                     && !entry.is_directory()
                     && entry.id() == id
                     && entry.etag() == Some(etag.as_str())
@@ -6130,8 +6119,8 @@ fn validate_offline_rename(
             )?,
             (Some(entry), Some((id, etag)))
                 if !entry.is_directory()
-                    && crate::dav::valid_remote_id(id)
-                    && crate::dav::strong_etag(etag)
+                    && valid_remote_id(id)
+                    && strong_etag(etag)
                     && entry.id() == id
                     && entry.etag() == Some(etag) =>
             {
@@ -7504,7 +7493,7 @@ fn confirmed_removal_matches(
     let id = removal
         .base_id
         .as_deref()
-        .filter(|id| crate::dav::valid_remote_id(id))
+        .filter(|id| valid_remote_id(id))
         .ok_or_else(|| AccountError::new("confirmed removal identity unavailable"))?;
     if entry.id() != id || entry.is_directory() != removal.directory {
         return Ok(false);
@@ -7512,11 +7501,11 @@ fn confirmed_removal_matches(
     let etag = removal
         .base_etag
         .as_deref()
-        .filter(|etag| crate::dav::strong_etag(etag))
+        .filter(|etag| strong_etag(etag))
         .ok_or_else(|| AccountError::new("confirmed removal version unavailable"))?;
     let current = entry
         .etag()
-        .filter(|etag| crate::dav::strong_etag(etag))
+        .filter(|etag| strong_etag(etag))
         .ok_or_else(|| AccountError::new("saved removal target version unavailable"))?;
     if current != etag {
         let rebased: bool = removal.directory && conn.query_row("SELECT EXISTS(SELECT 1 FROM removal_versions WHERE operation_id=?1 AND etag=?2)",params![removal.id,current], |row| row.get(0))
@@ -7550,7 +7539,7 @@ fn confirmed_removal_matches(
                         .strip_prefix("confirmed-directory:")
                         .map(str::to_owned)
                 })
-                .filter(|id| crate::dav::valid_remote_id(id))
+                .filter(|id| valid_remote_id(id))
                 .ok_or_else(|| AccountError::new("confirmed removal parent unavailable"))?
         }
     };
@@ -8439,7 +8428,7 @@ fn prepare_relocated_operation(
                 if let Some(message) = confirmed {
                     let remote = message
                         .strip_prefix("confirmed-directory:")
-                        .filter(|id| crate::dav::valid_remote_id(id))
+                        .filter(|id| valid_remote_id(id))
                         .ok_or_else(|| AccountError::new("invalid confirmed parent identity"))?;
                     new_parents.push(DirectoryIdentity::Remote(remote.to_owned()));
                     continue;
@@ -8488,7 +8477,7 @@ fn encode_parents(path: &[String], parents: &[DirectoryIdentity]) -> Result<Stri
     if path.is_empty()
         || parents.len() != path.len() - 1
         || parents.iter().any(|parent| match parent {
-            DirectoryIdentity::Remote(id) => !crate::dav::valid_remote_id(id),
+            DirectoryIdentity::Remote(id) => !valid_remote_id(id),
             DirectoryIdentity::Pending(id) => *id <= 0,
         })
     {
@@ -9391,7 +9380,7 @@ fn directory_snapshot_with_parent_in_root(
         let entry: Entry =
             serde_json::from_str(&row.map_err(|_| AccountError::new("invalid offline metadata"))?)
                 .map_err(|_| AccountError::new("invalid offline metadata"))?;
-        if !crate::dav::valid_remote_id(entry.id()) {
+        if !valid_remote_id(entry.id()) {
             return Err(AccountError::new("invalid offline metadata"));
         }
         snapshot.insert(&entry)?;
@@ -10371,8 +10360,8 @@ fn local_pin_original_in(
         if !pin.complete
             || !header_matches
             || !pin.tree.files.contains(&candidate)
-            || !crate::dav::valid_remote_id(&candidate.id)
-            || !crate::dav::strong_etag(&candidate.etag)
+            || !valid_remote_id(&candidate.id)
+            || !strong_etag(&candidate.etag)
         {
             return Err(AccountError::new(
                 "local original owner is incomplete; pin retained",

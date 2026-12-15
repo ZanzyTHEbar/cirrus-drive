@@ -1005,14 +1005,14 @@
     "crates/cirrus-api/Cargo.toml": "833398527cbff874c2c0dadfe39358d0c6cc240830b1540893ca8433d4f80570",
     "crates/cirrus-cli/Cargo.toml": "3c0b1fbf8a0e48da6467c73ce0eee236ef5cd6ef211db42c8ad81d8414a9460e",
     "crates/cirrus-client/Cargo.toml": "72fe71955cc66dd6194ae784296287b74d7c15bf90df483294ad7748681c492e",
-    "crates/cirrus-daemon/Cargo.toml": "eb6a3844c9a7b8fb8b6acaf250281d0e23b47e242edd3f392d27a94631521532",
+    "crates/cirrus-daemon/Cargo.toml": "bd5be5d0374c19ab83c8c3f6921975f4bb2f9e2b427178934383e5481d5eb2ca",
     "crates/cirrus-discovery/Cargo.toml": "c0f4bff87a8db791dd0a542cf5c069b02a02f72cf8cfb10dcbb9118a020f1ace",
     "crates/cirrus-fuse/Cargo.toml": "e86b660f8dd9050c8d8edb871bc406b7d2e1b619736eb6a8cbe71d6e4c246902",
     "crates/cirrus-runtime/Cargo.toml": "2af5e5cee104e99b26312ea6828b5cce05111569126cd5f843430650c1116bfb",
     "crates/cirrus-ui/Cargo.toml": "465713821870b9ef397c84bd2bd6f32670ff1253b8050a1c3a74ab22ae39014b",
     "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c"
   },
-  "lock_sha256": "33ed6b6e35d7dda3a5cd6a62b8b9b31ea8317895b3823b3948de3aaa84d84d5f",
+  "lock_sha256": "0edd6927e7cd7a57d082ecf82daf948f60e1f6bf2b4899043b8bb1777808402e",
   "metadata_command": [
     "cargo",
     "metadata",

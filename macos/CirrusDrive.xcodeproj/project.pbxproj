@@ -1,0 +1,249 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+/* Begin PBXBuildFile section */
+		A00000000000000000000001 /* RetainedCore.swift in App Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000001; };
+		A00000000000000000000002 /* AccountApplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000002; };
+		A00000000000000000000003 /* ApplicationWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000003; };
+		A00000000000000000000004 /* Configuration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000004; };
+		A00000000000000000000005 /* FinderRegistration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000005; };
+		A00000000000000000000006 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000006; };
+		A00000000000000000000007 /* RetainedCore.swift in Provider Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000001; };
+		A00000000000000000000008 /* RetainedCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000008; };
+		A00000000000000000000009 /* ProviderEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000009; };
+		A0000000000000000000000A /* ProviderItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000000A; };
+		A0000000000000000000000B /* ReplicatedExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000000B; };
+		A0000000000000000000000C /* SwiftProviderWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000000C; };
+		A0000000000000000000000D /* CirrusFileProvider.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B0000000000000000000000D; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		C00000000000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F00000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = E00000000000000000000002;
+			remoteInfo = CirrusFileProvider;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		D00000000000000000000003 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (A0000000000000000000000D, );
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		B00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RetainedCore.swift; sourceTree = "<group>"; };
+		B00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountApplication.swift; sourceTree = "<group>"; };
+		B00000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationWorker.swift; sourceTree = "<group>"; };
+		B00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Configuration.swift; sourceTree = "<group>"; };
+		B00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinderRegistration.swift; sourceTree = "<group>"; };
+		B00000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RetainedCatalog.swift; sourceTree = "<group>"; };
+		B00000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderEnumerator.swift; sourceTree = "<group>"; };
+		B0000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderItem.swift; sourceTree = "<group>"; };
+		B0000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplicatedExtension.swift; sourceTree = "<group>"; };
+		B0000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftProviderWorker.swift; sourceTree = "<group>"; };
+		B0000000000000000000000D = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CirrusFileProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B0000000000000000000000E = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Cirrus Drive.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B0000000000000000000000F = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = CirrusDrive.xcconfig; sourceTree = "<group>"; };
+		B00000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B00000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B00000000000000000000012 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CirrusDrive.entitlements; sourceTree = "<group>"; };
+		B00000000000000000000013 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CirrusFileProvider.entitlements; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		F00000000000000000000002 = {
+			isa = PBXGroup;
+			children = (F00000000000000000000003, F00000000000000000000004, F00000000000000000000005, B0000000000000000000000F, F00000000000000000000006, );
+			sourceTree = "<group>";
+		};
+		F00000000000000000000003 = {
+			isa = PBXGroup;
+			children = (B00000000000000000000002, B00000000000000000000003, B00000000000000000000004, B00000000000000000000005, B00000000000000000000006, B00000000000000000000010, B00000000000000000000012, );
+			path = Application;
+			sourceTree = "<group>";
+		};
+		F00000000000000000000004 = {
+			isa = PBXGroup;
+			children = (B00000000000000000000009, B0000000000000000000000A, B0000000000000000000000B, B0000000000000000000000C, B00000000000000000000011, B00000000000000000000013, );
+			path = FileProvider;
+			sourceTree = "<group>";
+		};
+		F00000000000000000000005 = {
+			isa = PBXGroup;
+			children = (B00000000000000000000001, B00000000000000000000008, );
+			path = RetainedCore;
+			sourceTree = "<group>";
+		};
+		F00000000000000000000006 = {
+			isa = PBXGroup;
+			children = (B0000000000000000000000E, B0000000000000000000000D, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		E00000000000000000000001 /* CirrusDrive */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F00000000000000000000008;
+			buildPhases = (D00000000000000000000001, D00000000000000000000003, );
+			buildRules = ();
+			dependencies = (C00000000000000000000002, );
+			name = CirrusDrive;
+			productName = "Cirrus Drive";
+			productReference = B0000000000000000000000E;
+			productType = "com.apple.product-type.application";
+		};
+		E00000000000000000000002 /* CirrusFileProvider */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F00000000000000000000009;
+			buildPhases = (D00000000000000000000002, );
+			buildRules = ();
+			dependencies = ();
+			name = CirrusFileProvider;
+			productName = CirrusFileProvider;
+			productReference = B0000000000000000000000D;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F00000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = F00000000000000000000007;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, );
+			mainGroup = F00000000000000000000002;
+			productRefGroup = F00000000000000000000006;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (E00000000000000000000001, E00000000000000000000002, );
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		D00000000000000000000001 /* App Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000003, A00000000000000000000004, A00000000000000000000005, A00000000000000000000006, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D00000000000000000000002 /* Provider Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A00000000000000000000007, A00000000000000000000008, A00000000000000000000009, A0000000000000000000000A, A0000000000000000000000B, A0000000000000000000000C, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C00000000000000000000002 = {
+			isa = PBXTargetDependency;
+			target = E00000000000000000000002;
+			targetProxy = C00000000000000000000001;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		F0000000000000000000000A /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0000000000000000000000F;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		F0000000000000000000000B /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0000000000000000000000F;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+			};
+			name = Release;
+		};
+		F0000000000000000000000C /* App Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Application/CirrusDrive.entitlements;
+				INFOPLIST_FILE = Application/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				OTHER_LDFLAGS = "$(inherited) -framework AppKit";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CIRRUS_BUNDLE_ID)";
+				PRODUCT_MODULE_NAME = CirrusApplication;
+				PRODUCT_NAME = "Cirrus Drive";
+				PROVISIONING_PROFILE_SPECIFIER = "$(CIRRUS_APP_PROFILE)";
+			};
+			name = Debug;
+		};
+		F0000000000000000000000D /* App Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Application/CirrusDrive.entitlements;
+				INFOPLIST_FILE = Application/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				OTHER_LDFLAGS = "$(inherited) -framework AppKit";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CIRRUS_BUNDLE_ID)";
+				PRODUCT_MODULE_NAME = CirrusApplication;
+				PRODUCT_NAME = "Cirrus Drive";
+				PROVISIONING_PROFILE_SPECIFIER = "$(CIRRUS_APP_PROFILE)";
+			};
+			name = Release;
+		};
+		F0000000000000000000000E /* Provider Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = FileProvider/CirrusFileProvider.entitlements;
+				INFOPLIST_FILE = FileProvider/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
+				OTHER_LDFLAGS = "$(inherited) -framework UniformTypeIdentifiers";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CIRRUS_BUNDLE_ID).FileProvider";
+				PRODUCT_NAME = CirrusFileProvider;
+				PROVISIONING_PROFILE_SPECIFIER = "$(CIRRUS_PROVIDER_PROFILE)";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		F0000000000000000000000F /* Provider Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = FileProvider/CirrusFileProvider.entitlements;
+				INFOPLIST_FILE = FileProvider/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
+				OTHER_LDFLAGS = "$(inherited) -framework UniformTypeIdentifiers";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CIRRUS_BUNDLE_ID).FileProvider";
+				PRODUCT_NAME = CirrusFileProvider;
+				PROVISIONING_PROFILE_SPECIFIER = "$(CIRRUS_PROVIDER_PROFILE)";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		F00000000000000000000007 = {isa = XCConfigurationList; buildConfigurations = (F0000000000000000000000A, F0000000000000000000000B, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		F00000000000000000000008 = {isa = XCConfigurationList; buildConfigurations = (F0000000000000000000000C, F0000000000000000000000D, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		F00000000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (F0000000000000000000000E, F0000000000000000000000F, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+	};
+	rootObject = F00000000000000000000001;
+}

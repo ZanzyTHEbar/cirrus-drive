@@ -2,6 +2,8 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use crate::storage_backend::{strong_etag, valid_remote_id};
+
 use super::{
     AccountError, FileVersion, PendingWrite, StorageRoot, database_in, encode_parents,
     has_unresolved, path_key, sqlite_storage_error, write_needs_attention,
@@ -53,8 +55,8 @@ impl UploadVerification {
                     || version.space != self.operation.space
                     || version.path != self.operation.path
                     || version.size != self.size
-                    || !crate::dav::valid_remote_id(&version.id)
-                    || !crate::dav::strong_etag(&version.etag)
+                    || !valid_remote_id(&version.id)
+                    || !strong_etag(&version.etag)
             })
             || (self.version.is_none() && (self.offset != 0 || self.parent_index != 0))
         {

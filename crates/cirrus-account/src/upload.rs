@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    AccountError, Accounts, DirectoryIdentity, DirectorySnapshot, FileVersion, ReadSession, dav,
+    AccountError, Accounts, DirectoryIdentity, DirectorySnapshot, FileVersion, ReadSession,
     offline,
+    storage_backend::{MetadataMode, valid_remote_id},
 };
 
 // Unlike ordinary preflight, a verification request cannot retry behind the
@@ -18,14 +19,10 @@ fn directory(
         error.retryable_read = true;
         error
     })?;
-    let entries = dav::directory_snapshot_once_in(
-        &session.root,
-        &session.base,
-        space,
-        path,
-        &session.account.access_token,
-        &session.client,
-    )?;
+    let entries =
+        session
+            .backend
+            .directory_snapshot(&session.root, space, path, MetadataMode::Once)?;
     offline::save_directory_snapshot(observation, session.base.as_str(), space, path, &entries)
         .map_err(|mut error| {
             // The GET succeeded; failure to persist its local observation is
@@ -173,14 +170,9 @@ impl Accounts {
         if crate::executor::active() {
             crate::executor::admit(self)?;
         }
-        dav::read_range(
-            &session.base,
-            &remote,
-            offset,
-            offset + u64::from(length) - 1,
-            &session.account.access_token,
-            &session.client,
-        )
+        session
+            .backend
+            .read_range(&remote, offset..=offset + u64::from(length) - 1)
     }
 
     pub(super) fn protect_dirty_bases(
@@ -300,13 +292,9 @@ impl Accounts {
             if !budget.admit() {
                 return Ok(false);
             }
-            let bytes = dav::read_range(
-                &session.base,
+            let bytes = session.backend.read_range(
                 &version,
-                verification.offset,
-                verification.offset + u64::from(length) - 1,
-                &session.account.access_token,
-                &session.client,
+                verification.offset..=verification.offset + u64::from(length) - 1,
             )?;
             if bytes != data.range(verification.offset, length)? {
                 return Err(AccountError::new(
@@ -326,7 +314,7 @@ impl Accounts {
             }
             let index = verification.parent_index;
             let expected = match &operation.parents[index] {
-                DirectoryIdentity::Remote(id) if dav::valid_remote_id(id) => id.clone(),
+                DirectoryIdentity::Remote(id) if valid_remote_id(id) => id.clone(),
                 DirectoryIdentity::Pending(id) => {
                     let confirmed =
                         offline::confirmed_directory(&session.root, session.base.as_str(), *id)?

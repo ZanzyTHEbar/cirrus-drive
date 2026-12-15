@@ -14,6 +14,7 @@ use quick_xml::{
 };
 
 use crate::AccountError;
+use crate::storage_backend::MAX_ENTRIES;
 
 // Wire markup need not fit the decoded metadata budget. A malformed single
 // XML token is still bounded by this total, even before the record check.
@@ -89,7 +90,7 @@ pub(super) fn responses(
             Event::Start(_) | Event::Empty(_) if depth > 0 => {
                 if depth == 1 {
                     records += 1;
-                    if records > super::MAX_ENTRIES + 2 {
+                    if records > MAX_ENTRIES + 2 {
                         return Err(AccountError::new(
                             "directory XML record count exceeds its bound",
                         ));

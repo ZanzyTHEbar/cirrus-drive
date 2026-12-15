@@ -17,6 +17,7 @@ use rustix::{
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+use crate::storage_backend::{valid_logical_path, valid_remote_id};
 use crate::{AccountError, FileVersion, account_storage::StorageRoot, offline};
 
 const CHUNK: u64 = 128 * 1024;
@@ -48,15 +49,7 @@ fn invalid() -> AccountError {
 }
 
 fn key(path: &[String]) -> Result<String, AccountError> {
-    if path.len() > 128
-        || path.iter().any(|s| {
-            s.is_empty()
-                || s == "."
-                || s == ".."
-                || s.contains('/')
-                || s.chars().any(char::is_control)
-        })
-    {
+    if !valid_logical_path(path) {
         return Err(AccountError::new("invalid Space path"));
     }
     serde_json::to_string(path).map_err(|_| invalid())
@@ -531,9 +524,7 @@ pub(crate) fn pin_copy_entries(
         // PinTree represents the Space root by an empty ID, not an observed
         // remote resource ID. Preserve that explicit sentinel, never invent one.
         let space_root = path.is_empty() && captured_root.is_empty() && resource.is_empty();
-        if !path.starts_with(&captured_root)
-            || (!space_root && !crate::dav::valid_remote_id(&resource))
-        {
+        if !path.starts_with(&captured_root) || (!space_root && !valid_remote_id(&resource)) {
             return Err(invalid());
         }
         entries.push((

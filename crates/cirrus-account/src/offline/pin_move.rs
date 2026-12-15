@@ -1,6 +1,7 @@
 //! Bounded ownership planning for explicit offline remote-directory replacement.
 
 use super::{AccountError, Connection, FileVersion, MAX_PIN_BYTES, PinTree, params};
+use crate::storage_backend::{strong_etag, valid_logical_path, valid_remote_id};
 
 struct Owner {
     root: Vec<String>,
@@ -72,17 +73,6 @@ fn refused() -> AccountError {
     AccountError::new("rename would displace or split a pin")
 }
 
-fn valid_path(path: &[String]) -> bool {
-    path.len() <= 128
-        && path.iter().all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.contains('/')
-                && !part.chars().any(char::is_control)
-        })
-}
-
 fn subtree(tree: &PinTree, root: &[String]) -> PinTree {
     PinTree {
         is_dir: tree.directories.iter().any(|(p, _)| p == root),
@@ -111,7 +101,7 @@ fn rebase(
     } else {
         path.to_vec()
     };
-    if !valid_path(&next) {
+    if !valid_logical_path(&next) {
         return Err(refused());
     }
     super::path_key(&next)?;
@@ -158,10 +148,10 @@ fn verified_tree(
         })
     };
     for (path, id) in &directories {
-        if !valid_path(path) || !path.starts_with(root)
+        if !valid_logical_path(path) || !path.starts_with(root)
             // Space-root pins use the existing empty-ID sentinel; it is not a
             // remote resource identity and never authorizes either MOVE side.
-            || !(crate::dav::valid_remote_id(id) || (path.is_empty() && id.is_empty()))
+            || !(valid_remote_id(id) || (path.is_empty() && id.is_empty()))
             || (path != root && !has_parent(path))
         {
             return Err(refused());
@@ -180,12 +170,12 @@ fn verified_tree(
     }
     let mut bytes = 0u64;
     for version in &files {
-        if !valid_path(&version.path)
+        if !valid_logical_path(&version.path)
             || !version.path.starts_with(root)
             || version.instance != instance
             || version.space != space
-            || !crate::dav::valid_remote_id(&version.id)
-            || !crate::dav::strong_etag(&version.etag)
+            || !valid_remote_id(&version.id)
+            || !strong_etag(&version.etag)
             || (is_dir
                 && (!has_parent(&version.path)
                     || directories
@@ -291,7 +281,7 @@ fn incoming_tree(
                     id: entry.id().to_owned(),
                     etag: entry
                         .etag()
-                        .filter(|etag| crate::dav::strong_etag(etag))
+                        .filter(|etag| strong_etag(etag))
                         .ok_or_else(refused)?
                         .to_owned(),
                     size: entry.size().ok_or_else(refused)?,
@@ -454,10 +444,10 @@ pub(super) fn replace(
         || destination.is_empty()
         || source.starts_with(destination)
         || destination.starts_with(source)
-        || !valid_path(source)
-        || !valid_path(destination)
-        || !crate::dav::valid_remote_id(target.0)
-        || !crate::dav::strong_etag(target.1)
+        || !valid_logical_path(source)
+        || !valid_logical_path(destination)
+        || !valid_remote_id(target.0)
+        || !strong_etag(target.1)
     {
         return Err(refused());
     }
@@ -510,7 +500,7 @@ pub(super) fn replace(
         for (id, encoded, bytes) in page {
             after = Some(id);
             let root: Vec<String> = serde_json::from_str(&encoded).map_err(|_| refused())?;
-            if !valid_path(&root) {
+            if !valid_logical_path(&root) {
                 return Err(refused());
             }
             super::path_key(&root)?;

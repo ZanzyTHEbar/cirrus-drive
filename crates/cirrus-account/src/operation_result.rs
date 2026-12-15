@@ -3,7 +3,8 @@
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountError, Accounts, FileVersion, MountBinding, dav, offline};
+use crate::storage_backend::{strong_etag, valid_remote_id};
+use crate::{AccountError, Accounts, FileVersion, MountBinding, offline};
 
 /// Immutable operation correlation returned from a staged snapshot.
 ///
@@ -227,8 +228,8 @@ pub(crate) fn result_in(
                 || verified.path != operation.path
                 || Some(&verified.id) != base_id.as_ref()
                 || Some(&verified.etag) != base_etag.as_ref()
-                || !dav::valid_remote_id(&verified.id)
-                || !dav::strong_etag(&verified.etag)
+                || !valid_remote_id(&verified.id)
+                || !strong_etag(&verified.etag)
             {
                 return Err(unavailable());
             }
@@ -273,8 +274,8 @@ pub(crate) fn result_in(
                 || version.path != operation.path
                 || Some(&version.id) != id.as_ref()
                 || Some(&version.etag) != etag.as_ref()
-                || !dav::valid_remote_id(&version.id)
-                || !dav::strong_etag(&version.etag)
+                || !valid_remote_id(&version.id)
+                || !strong_etag(&version.etag)
                 || digest.len() != 64
                 || !digest
                     .bytes()

@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 pub use crate::provider_catalog::Item as ProviderItem;
 use crate::{
     AccountError, Accounts, DirectoryIdentity, Entry, FileVersion, MountBinding, OperationHandle,
-    OperationResult, dav, offline,
+    OperationResult, offline,
     provider_catalog::{Catalog, Item},
+    storage_backend::{MetadataMode, strong_etag},
 };
 
 pub(crate) const DDL: &str = "
@@ -659,7 +660,7 @@ impl Accounts {
                 source.id(),
                 source
                     .etag()
-                    .filter(|e| dav::strong_etag(e))
+                    .filter(|e| strong_etag(e))
                     .ok_or(Error::Conflict)?,
             ),
             &record.path,
@@ -692,7 +693,7 @@ impl Accounts {
             return Ok(None);
         }
         let (id, etag) = snapshot.remote_parent()?;
-        if Some(id.as_str()) != operation.base_id.as_deref() || !dav::strong_etag(&etag) {
+        if Some(id.as_str()) != operation.base_id.as_deref() || !strong_etag(&etag) {
             return Ok(None);
         }
         let records = {
@@ -1061,14 +1062,7 @@ impl Accounts {
                             return Err(Error::Cancelled);
                         }
                         let end = (offset + 131072).min(remote.size) - 1;
-                        hash.update(dav::read_range(
-                            &session.base,
-                            &remote,
-                            offset,
-                            end,
-                            &session.account.access_token,
-                            &session.client,
-                        )?);
+                        hash.update(session.backend.read_range(&remote, offset..=end)?);
                         offset = end + 1;
                     }
                     let expected = source
@@ -1139,7 +1133,7 @@ impl Accounts {
                     &source_path,
                     old.id(),
                     old.etag()
-                        .filter(|e| dav::strong_etag(e))
+                        .filter(|e| strong_etag(e))
                         .ok_or(Error::Conflict)?,
                 ),
                 &target_path,
@@ -1495,7 +1489,7 @@ impl Accounts {
             let entry = fresh.as_ref().ok_or(Error::Conflict)?;
             if entry.id() != id
                 || entry.is_directory() != *directory
-                || !entry.etag().is_some_and(dav::strong_etag)
+                || !entry.etag().is_some_and(strong_etag)
                 || (!directory && (entry.etag() != etag.as_deref() || entry.size() != *size))
             {
                 return Err(Error::Conflict);
@@ -2005,13 +1999,11 @@ struct Observation<'a> {
 fn observe(scope: &Observation<'_>, path: &[String]) -> Result<crate::DirectorySnapshot> {
     let session = scope.session;
     let observation = offline::begin_snapshot_in(&session.root)?;
-    let snapshot = dav::directory_snapshot_in(
+    let snapshot = session.backend.directory_snapshot(
         &session.root,
-        &session.base,
         scope.space,
         path,
-        &session.account.access_token,
-        &session.client,
+        MetadataMode::Retry,
     )?;
     if !offline::save_directory_snapshot(
         observation,
@@ -2052,7 +2044,7 @@ fn entry_version(binding: &MountBinding, path: &[String], e: &Entry) -> Result<F
         id: e.id().into(),
         etag: e
             .etag()
-            .filter(|s| dav::strong_etag(s))
+            .filter(|s| strong_etag(s))
             .ok_or(Error::Conflict)?
             .into(),
         size: e.size().ok_or(Error::Conflict)?,
@@ -2102,7 +2094,7 @@ fn collect_removals(
             entry.id().into(),
             entry
                 .etag()
-                .filter(|e| dav::strong_etag(e))
+                .filter(|e| strong_etag(e))
                 .ok_or(Error::Conflict)?
                 .into(),
         )),
