@@ -125,3 +125,4 @@ See the [maintainer handoff](packaging/releasing.md) for the proposed artifact a
 ## Contributing and license
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Cirrus Drive is licensed under [Apache License 2.0](LICENSE); dependencies have their own licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md), including Rune and font notices.
+
